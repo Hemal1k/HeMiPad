@@ -71,9 +71,21 @@ pub fn dir() -> Option<PathBuf> {
     Some(dir)
 }
 
-/// %AppData%\HeMi\HeMiPad\settings.ini
+/// %AppData%\HeMi\HeMiPad\Config – the settings apart from the app and its logs (the user's wish, 2026-12). What older
+/// versions kept in %AppData%\HeMi\HeMiPad itself is moved there when the folder is made.
+pub fn config_dir() -> Option<PathBuf> {
+    let base = dir()?;
+    let config = base.join("Config");
+    if !config.is_dir() {
+        let _ = std::fs::create_dir_all(&config);
+        let _ = std::fs::rename(base.join("settings.ini"), config.join("settings.ini"));
+    }
+    Some(config)
+}
+
+/// %AppData%\HeMi\HeMiPad\Config\settings.ini
 fn file() -> Option<PathBuf> {
-    Some(dir()?.join("settings.ini"))
+    Some(config_dir()?.join("settings.ini"))
 }
 impl Settings {
     pub fn load() -> Settings {
