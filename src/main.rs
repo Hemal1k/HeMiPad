@@ -28,8 +28,8 @@ fn main() -> eframe::Result {
             .map(PathBuf::from)
             .find(|a| !a.as_os_str().is_empty()),
     };
-    let s = settings::Settings::load();
-    i18n::set(s.language);
+    let mut s = settings::Settings::load();
+    s.language = i18n::start_shared(s.language);
     log::set_enabled(s.logging);
     log::catch_panics();
     // the installer after an installation or a move to another folder: the File Explorer item points to this exe

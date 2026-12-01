@@ -238,6 +238,7 @@ impl HeMiPadApp {
         theme::install_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, &p);
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        i18n::watch_shared(&cc.egui_ctx);
         let hwnd = match cc.window_handle().map(|h| h.as_raw()) {
             Ok(RawWindowHandle::Win32(w)) => w.hwnd.get(),
             _ => 0,
@@ -2512,6 +2513,7 @@ impl HeMiPadApp {
                 Act::UiLang(c) => {
                     self.s.language = c;
                     i18n::set(c);
+                    i18n::write_shared(c);
                 }
                 Act::Encoding(e) => {
                     if e != self.enc {
@@ -2599,6 +2601,11 @@ impl HeMiPadApp {
 impl eframe::App for HeMiPadApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // another HeMi app switched the shared language: this app's setting follows it
+        if self.s.language != i18n::choice() {
+            self.s.language = i18n::choice();
+            let _ = self.s.save();
+        }
         self.follow_theme(&ctx, false);
 
         // closing the window: ask about unsaved changes, remember the window
