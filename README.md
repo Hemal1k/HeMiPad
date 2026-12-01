@@ -15,7 +15,7 @@ Everything of the classic Notepad – in the look of Windows 11, with **dark mod
 
 | File | For |
 |---|---|
-| `HeMiPad-Setup.exe` | The installer – just for you (no administrator) or for all users (Program Files), x64 or ARM64, with a Start menu entry and an uninstaller. |
+| `HeMiPad-Setup.exe` | The installer – just for you (no administrator) or for all users (Program Files), x64 or ARM64, with a Start menu entry, "Open with" for text files, an uninstaller and (for all users) the option to open HeMiPad instead of Notepad. |
 | `HeMiPad-Portable.exe` | Just the program for x64; run it from any folder. |
 | `HeMiPad-Portable-arm64.exe` | The same for Windows on ARM. |
 

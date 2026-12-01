@@ -7,30 +7,50 @@ use std::ptr::{null, null_mut};
 use std::sync::Mutex;
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH, DEFAULT_QUALITY, DeleteDC, DeleteObject,
-    GetDeviceCaps, GetTextExtentExPointW, GetTextExtentPoint32W, GetTextMetricsW, HDC, LOGPIXELSX, LOGPIXELSY,
-    OUT_DEFAULT_PRECIS, PHYSICALHEIGHT, PHYSICALOFFSETX, PHYSICALOFFSETY, PHYSICALWIDTH, SelectObject, SetBkMode,
-    TEXTMETRICW, TRANSPARENT, TextOutW,
+    CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH, DEFAULT_QUALITY, DeleteDC,
+    DeleteObject, GetDeviceCaps, GetTextExtentExPointW, GetTextExtentPoint32W, GetTextMetricsW,
+    HDC, LOGPIXELSX, LOGPIXELSY, OUT_DEFAULT_PRECIS, PHYSICALHEIGHT, PHYSICALOFFSETX,
+    PHYSICALOFFSETY, PHYSICALWIDTH, SelectObject, SetBkMode, TEXTMETRICW, TRANSPARENT, TextOutW,
 };
 use windows_sys::Win32::Storage::Xps::{DOCINFOW, EndDoc, EndPage, StartDocW, StartPage};
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    PAGESETUPDLGW, PD_NOPAGENUMS, PD_NOSELECTION, PD_RETURNDC, PD_SELECTION, PD_USEDEVMODECOPIESANDCOLLATE,
-    PRINTDLGW, PSD_INHUNDREDTHSOFMILLIMETERS, PSD_MARGINS, PageSetupDlgW, PrintDlgW,
+    PAGESETUPDLGW, PD_NOPAGENUMS, PD_NOSELECTION, PD_RETURNDC, PD_SELECTION,
+    PD_USEDEVMODECOPIESANDCOLLATE, PRINTDLGW, PSD_INHUNDREDTHSOFMILLIMETERS, PSD_MARGINS,
+    PageSetupDlgW, PrintDlgW,
 };
 
 /// True when Windows has at least one printer (local or connected). Without one, the dialogs of Windows
 /// would only offer to install a printer, in a window that does not look like HeMiPad.
 pub fn has_printer() -> bool {
-    use windows_sys::Win32::Graphics::Printing::{EnumPrintersW, PRINTER_ENUM_CONNECTIONS, PRINTER_ENUM_LOCAL};
+    use windows_sys::Win32::Graphics::Printing::{
+        EnumPrintersW, PRINTER_ENUM_CONNECTIONS, PRINTER_ENUM_LOCAL,
+    };
     let (mut needed, mut count) = (0u32, 0u32);
     // SAFETY: the first call only asks for the size (no buffer); the second gets a buffer of exactly that size.
     unsafe {
-        EnumPrintersW(PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS, null(), 4, null_mut(), 0, &mut needed, &mut count);
+        EnumPrintersW(
+            PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS,
+            null(),
+            4,
+            null_mut(),
+            0,
+            &mut needed,
+            &mut count,
+        );
         if needed == 0 {
             return false;
         }
         let mut buf = vec![0u8; needed as usize];
-        EnumPrintersW(PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS, null(), 4, buf.as_mut_ptr(), needed, &mut needed, &mut count) != 0 && count > 0
+        EnumPrintersW(
+            PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS,
+            null(),
+            4,
+            buf.as_mut_ptr(),
+            needed,
+            &mut needed,
+            &mut count,
+        ) != 0
+            && count > 0
     }
 }
 
@@ -47,19 +67,36 @@ pub fn page_setup(owner: isize, margins: &mut [i32; 4]) -> bool {
     ps.hDevMode = dev.0 as _;
     ps.hDevNames = dev.1 as _;
     ps.Flags = PSD_INHUNDREDTHSOFMILLIMETERS | PSD_MARGINS;
-    ps.rtMargin = RECT { left: margins[0], top: margins[1], right: margins[2], bottom: margins[3] };
+    ps.rtMargin = RECT {
+        left: margins[0],
+        top: margins[1],
+        right: margins[2],
+        bottom: margins[3],
+    };
     // SAFETY: `ps` is filled in with its size set; the device HGLOBALs are null or the ones Windows gave last time.
     let ok = unsafe { PageSetupDlgW(&mut ps) } != 0;
     *dev = (ps.hDevMode as usize, ps.hDevNames as usize);
     if ok {
-        *margins = [ps.rtMargin.left, ps.rtMargin.top, ps.rtMargin.right, ps.rtMargin.bottom];
+        *margins = [
+            ps.rtMargin.left,
+            ps.rtMargin.top,
+            ps.rtMargin.right,
+            ps.rtMargin.bottom,
+        ];
     }
     ok
 }
 
 /// The Print dialog and the printing. `selection` = the selected text (offered as "Selection").
 /// Ok(false) when cancelled.
-pub fn print(owner: isize, title: &str, text: &str, selection: Option<&str>, font: &FontChoice, margins: [i32; 4]) -> Result<bool, String> {
+pub fn print(
+    owner: isize,
+    title: &str,
+    text: &str,
+    selection: Option<&str>,
+    font: &FontChoice,
+    margins: [i32; 4],
+) -> Result<bool, String> {
     let mut dev = DEVICE.lock().unwrap();
     // SAFETY: PRINTDLGW is a plain C struct; all zeros is its documented empty state.
     let mut pd: PRINTDLGW = unsafe { std::mem::zeroed() };
@@ -67,7 +104,14 @@ pub fn print(owner: isize, title: &str, text: &str, selection: Option<&str>, fon
     pd.hwndOwner = owner as HWND;
     pd.hDevMode = dev.0 as _;
     pd.hDevNames = dev.1 as _;
-    pd.Flags = PD_RETURNDC | PD_USEDEVMODECOPIESANDCOLLATE | PD_NOPAGENUMS | if selection.is_none() { PD_NOSELECTION } else { 0 };
+    pd.Flags = PD_RETURNDC
+        | PD_USEDEVMODECOPIESANDCOLLATE
+        | PD_NOPAGENUMS
+        | if selection.is_none() {
+            PD_NOSELECTION
+        } else {
+            0
+        };
     pd.nCopies = 1;
     // SAFETY: as PageSetupDlgW above.
     let ok = unsafe { PrintDlgW(&mut pd) } != 0;
@@ -112,20 +156,39 @@ fn gdi_len(s: &[u16]) -> i32 {
 
 /// # Safety
 /// `hdc` must be a valid printer DC that stays alive for the call.
-unsafe fn print_to(hdc: HDC, title: &str, text: &str, font: &FontChoice, m: [i32; 4]) -> Result<(), String> {
+unsafe fn print_to(
+    hdc: HDC,
+    title: &str,
+    text: &str,
+    font: &FontChoice,
+    m: [i32; 4],
+) -> Result<(), String> {
     // SAFETY: `hdc` is valid (the caller's promise); every buffer passed to GDI is local and lives for the call,
     // with its length passed through gdi_len; the font and the selected object are put back and deleted at the end.
     unsafe {
-        let (dpi_x, dpi_y) = (GetDeviceCaps(hdc, LOGPIXELSX as _), GetDeviceCaps(hdc, LOGPIXELSY as _));
-        let (phys_w, phys_h) = (GetDeviceCaps(hdc, PHYSICALWIDTH as _), GetDeviceCaps(hdc, PHYSICALHEIGHT as _));
-        let (off_x, off_y) = (GetDeviceCaps(hdc, PHYSICALOFFSETX as _), GetDeviceCaps(hdc, PHYSICALOFFSETY as _));
+        let (dpi_x, dpi_y) = (
+            GetDeviceCaps(hdc, LOGPIXELSX as _),
+            GetDeviceCaps(hdc, LOGPIXELSY as _),
+        );
+        let (phys_w, phys_h) = (
+            GetDeviceCaps(hdc, PHYSICALWIDTH as _),
+            GetDeviceCaps(hdc, PHYSICALHEIGHT as _),
+        );
+        let (off_x, off_y) = (
+            GetDeviceCaps(hdc, PHYSICALOFFSETX as _),
+            GetDeviceCaps(hdc, PHYSICALOFFSETY as _),
+        );
         let mm = |v: i32, dpi: i32| (v as i64 * dpi as i64 / 2540) as i32;
         let left = (mm(m[0], dpi_x) - off_x).max(0);
         let right = phys_w - mm(m[2], dpi_x) - off_x;
         let top = (mm(m[1], dpi_y) - off_y).max(0);
         let bottom = phys_h - mm(m[3], dpi_y) - off_y;
         if right - left < 50 || bottom - top < 50 {
-            return Err(tr("The margins leave no room for text.", "Okraje nenechávají místo pro text.").into());
+            return Err(tr(
+                "The margins leave no room for text.",
+                "Okraje nenechávají místo pro text.",
+            )
+            .into());
         }
 
         let face = wide(&font.face);
@@ -153,7 +216,13 @@ unsafe fn print_to(hdc: HDC, title: &str, text: &str, font: &FontChoice, m: [i32
         let lh = (tm.tmHeight + tm.tmExternalLeading).max(1);
 
         let doc_name = wide(title);
-        let di = DOCINFOW { cbSize: std::mem::size_of::<DOCINFOW>() as i32, lpszDocName: doc_name.as_ptr(), lpszOutput: null(), lpszDatatype: null(), fwType: 0 };
+        let di = DOCINFOW {
+            cbSize: std::mem::size_of::<DOCINFOW>() as i32,
+            lpszDocName: doc_name.as_ptr(),
+            lpszOutput: null(),
+            lpszDatatype: null(),
+            fwType: 0,
+        };
         if StartDocW(hdc, &di) <= 0 {
             SelectObject(hdc, old);
             DeleteObject(hfont as _);
@@ -169,7 +238,13 @@ unsafe fn print_to(hdc: HDC, title: &str, text: &str, font: &FontChoice, m: [i32
         let centered = |s: &[u16], y: i32| {
             let mut sz = std::mem::zeroed();
             GetTextExtentPoint32W(hdc, s.as_ptr(), gdi_len(s), &mut sz);
-            TextOutW(hdc, left + ((width - sz.cx) / 2).max(0), y, s.as_ptr(), gdi_len(s));
+            TextOutW(
+                hdc,
+                left + ((width - sz.cx) / 2).max(0),
+                y,
+                s.as_ptr(),
+                gdi_len(s),
+            );
         };
         let title_w: Vec<u16> = title.encode_utf16().collect();
         let new_page = |page: &mut i32, y: &mut i32| {
@@ -179,7 +254,10 @@ unsafe fn print_to(hdc: HDC, title: &str, text: &str, font: &FontChoice, m: [i32
             StartPage(hdc);
             *page += 1;
             centered(&title_w, top);
-            let foot: Vec<u16> = tr("Page {n}", "Stránka {n}").replace("{n}", &page.to_string()).encode_utf16().collect();
+            let foot: Vec<u16> = tr("Page {n}", "Stránka {n}")
+                .replace("{n}", &page.to_string())
+                .encode_utf16()
+                .collect();
             centered(&foot, bottom - lh);
             *y = body_top;
         };
@@ -196,7 +274,15 @@ unsafe fn print_to(hdc: HDC, title: &str, text: &str, font: &FontChoice, m: [i32
                 }
                 let mut fit = 0i32;
                 let mut sz = std::mem::zeroed();
-                GetTextExtentExPointW(hdc, w.as_ptr(), gdi_len(&w), width, &mut fit, null_mut(), &mut sz);
+                GetTextExtentExPointW(
+                    hdc,
+                    w.as_ptr(),
+                    gdi_len(&w),
+                    width,
+                    &mut fit,
+                    null_mut(),
+                    &mut sz,
+                );
                 let mut n = (fit.max(1) as usize).min(w.len());
                 if n < w.len() {
                     // break after the last space that fits

@@ -78,9 +78,13 @@ fn file() -> Option<PathBuf> {
 impl Settings {
     pub fn load() -> Settings {
         let mut s = Settings::default();
-        let Some(text) = file().and_then(|f| std::fs::read_to_string(f).ok()) else { return s };
+        let Some(text) = file().and_then(|f| std::fs::read_to_string(f).ok()) else {
+            return s;
+        };
         for line in text.lines() {
-            let Some((k, v)) = line.split_once('=') else { continue };
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
             let (k, v) = (k.trim(), v.trim());
             let b = v == "1" || v.eq_ignore_ascii_case("true");
             let f = v.parse::<f32>().ok();
@@ -120,7 +124,9 @@ impl Settings {
 
     /// Writes settings.ini (first to a temporary file, so a crash never leaves half of it).
     pub fn save(&self) -> std::io::Result<()> {
-        let Some(f) = file() else { return Err(std::io::Error::other("APPDATA is not set")) };
+        let Some(f) = file() else {
+            return Err(std::io::Error::other("APPDATA is not set"));
+        };
         let b = |v: bool| if v { "1" } else { "0" };
         let m = self.margins;
         let text = format!(
@@ -143,7 +149,9 @@ impl Settings {
             self.width.round(),
             self.height.round(),
             b(self.maximized),
-            self.position.map(|(x, y)| format!("Position={},{}\n", x.round(), y.round())).unwrap_or_default(),
+            self.position
+                .map(|(x, y)| format!("Position={},{}\n", x.round(), y.round()))
+                .unwrap_or_default(),
             self.scale,
             b(self.logging),
         );

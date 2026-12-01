@@ -1,6 +1,6 @@
 [package]
 name = "hemipad"
-version = "1.4.2"
+version = "1.5.0"
 edition = "2024"
 description = "HeMiPad – a fast, simple text editor"
 authors = ["Richard Hemala"]
@@ -16,6 +16,7 @@ raw-window-handle = "0.6.2"
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Globalization",
+    "Win32_System_Environment",
     "Win32_System_Registry",
     "Win32_Security",
     "Win32_System_Memory",

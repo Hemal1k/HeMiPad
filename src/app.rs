@@ -14,15 +14,16 @@ use crate::spell::{self, Reply, Spell};
 use crate::syntax::{self, Colors, Lang};
 use crate::sys;
 use crate::theme::{self, Palette, glyph};
-use crate::widgets::{Btn, CARD_RADIUS, Tone, card, dropdown, info_bar, row_layout, section, toggle};
-use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, Event, Galley, Id, Key, KeyboardShortcut, Layout, Margin, Modifiers, Rect, RichText, Shape, Stroke, TextBuffer, UiBuilder, pos2, vec2,
-};
+use crate::widgets::{Btn, CARD_RADIUS, Tone, card, dropdown, row_layout, section, toast, toggle};
 use eframe::egui::text::{CCursor, CCursorRange};
 use eframe::egui::text_edit::TextEditState;
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, Event, Galley, Id, Key, KeyboardShortcut, Layout,
+    Margin, Modifiers, Rect, RichText, Shape, Stroke, TextBuffer, UiBuilder, pos2, vec2,
+};
 use raw_window_handle::{
-    DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle, WindowHandle,
-    WindowsDisplayHandle,
+    DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle,
+    RawWindowHandle, WindowHandle, WindowsDisplayHandle,
 };
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -70,7 +71,10 @@ fn chars_of(r: CCursorRange) -> Range<usize> {
 
 fn char_range_to_bytes(text: &str, r: &Range<usize>) -> Range<usize> {
     let s = byte_at(text, r.start);
-    let e = s + text[s..].char_indices().nth(r.end - r.start).map_or(text.len() - s, |(b, _)| b);
+    let e = s + text[s..]
+        .char_indices()
+        .nth(r.end - r.start)
+        .map_or(text.len() - s, |(b, _)| b);
     s..e
 }
 
@@ -152,6 +156,7 @@ enum Act {
     UiLang(i18n::Choice),
     Theme(u8),
     ShellMenu,
+    ToggleClassic,
     Logging,
     OpenLog,
     OpenSettingsFolder,
@@ -171,6 +176,8 @@ pub struct HeMiPadApp {
     mica: bool,
     /// The item Open in HeMiPad is in the File Explorer menu.
     shell_menu: bool,
+    /// Windows 11 with the full right-click menu of Windows 10 (for this user).
+    classic_on: bool,
     /// Windows 11: its new menu shows the item only under "Show more options".
     win11: bool,
     p: Palette,
@@ -239,6 +246,7 @@ impl HeMiPadApp {
         let mut app = HeMiPadApp {
             mica,
             shell_menu: crate::shell_menu::is_on(),
+            classic_on: crate::shell_menu::classic_is_on(),
             win11: crate::sys::windows_11(),
             p,
             source,
@@ -291,7 +299,13 @@ impl HeMiPadApp {
             } else {
                 app.lang = Lang::from_path(&f);
                 app.path = Some(f);
-                app.toast(tr("The file does not exist yet – it will be created when you save.", "Soubor zatím neexistuje – vytvoří se při uložení."), Tone::Caution);
+                app.toast(
+                    tr(
+                        "The file does not exist yet – it will be created when you save.",
+                        "Soubor zatím neexistuje – vytvoří se při uložení.",
+                    ),
+                    Tone::Caution,
+                );
             }
         }
         app.request_focus(&cc.egui_ctx);
@@ -313,8 +327,14 @@ impl HeMiPadApp {
     fn reset_editor(&mut self, ctx: &egui::Context, cursor: usize) {
         let mut st = TextEditState::default();
         let max_undos = (64_000_000 / self.text.len().max(1)).clamp(4, 100);
-        st.set_undoer(egui::util::undoer::Undoer::with_settings(egui::util::undoer::Settings { max_undos, ..Default::default() }));
-        st.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(cursor))));
+        st.set_undoer(egui::util::undoer::Undoer::with_settings(
+            egui::util::undoer::Settings {
+                max_undos,
+                ..Default::default()
+            },
+        ));
+        st.cursor
+            .set_char_range(Some(CCursorRange::one(CCursor::new(cursor))));
         st.store(ctx, editor_id());
         self.selection = cursor..cursor;
     }
@@ -344,7 +364,11 @@ impl HeMiPadApp {
             Ok(l) => {
                 // the log itself opened in HeMiPad: not written in it (the window would see it change at once)
                 if log::file().is_none_or(|f| !same_file(&f, path)) {
-                    log::write(&format!("Opened {} ({})", path.display(), l.encoding.label()));
+                    log::write(&format!(
+                        "Opened {} ({})",
+                        path.display(),
+                        l.encoding.label()
+                    ));
                 }
                 self.text = l.text;
                 self.enc = l.encoding;
@@ -375,7 +399,13 @@ impl HeMiPadApp {
                     self.toast(t, Tone::Caution);
                 }
             }
-            Err(e) => self.fail(format!("{}: {e}", tr("The file cannot be opened", "Soubor nejde otevřít")), Some(path)),
+            Err(e) => self.fail(
+                format!(
+                    "{}: {e}",
+                    tr("The file cannot be opened", "Soubor nejde otevřít")
+                ),
+                Some(path),
+            ),
         }
     }
 
@@ -409,11 +439,18 @@ impl HeMiPadApp {
                 let mut d = rfd::FileDialog::new()
                     .set_parent(&Parent(self.hwnd))
                     .set_title(tr("Save as", "Uložit jako"))
-                    .add_filter(tr("Text documents (*.txt)", "Textové dokumenty (*.txt)"), &["txt"])
+                    .add_filter(
+                        tr("Text documents (*.txt)", "Textové dokumenty (*.txt)"),
+                        &["txt"],
+                    )
                     .add_filter(tr("All files (*.*)", "Všechny soubory (*.*)"), &["*"]);
                 d = match &self.path {
                     Some(p) => {
-                        let d = d.set_file_name(p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+                        let d = d.set_file_name(
+                            p.file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default(),
+                        );
                         match p.parent() {
                             Some(dir) => d.set_directory(dir),
                             None => d,
@@ -432,7 +469,14 @@ impl HeMiPadApp {
 
     /// Before writing: another program changed the file (`changed_ok` = the user said overwrite), or characters
     /// would be lost in ANSI / OEM (`lossy_ok` = the user said save anyway). Each asks first, as Notepad does.
-    fn save_checked(&mut self, ctx: &egui::Context, path: PathBuf, then: Option<Pending>, changed_ok: bool, lossy_ok: bool) {
+    fn save_checked(
+        &mut self,
+        ctx: &egui::Context,
+        path: PathBuf,
+        then: Option<Pending>,
+        changed_ok: bool,
+        lossy_ok: bool,
+    ) {
         if !changed_ok && self.path.as_ref() == Some(&path) {
             let now = doc::modified_time(&path);
             if now.is_some() && now != self.mtime {
@@ -457,7 +501,12 @@ impl HeMiPadApp {
         match doc::save(&path, &self.text, self.enc, self.eol) {
             Ok(lossy) => {
                 if log::file().is_none_or(|f| !same_file(&f, &path)) {
-                    log::write(&format!("Saved {} ({}, {})", path.display(), self.enc.label(), self.eol.label()));
+                    log::write(&format!(
+                        "Saved {} ({}, {})",
+                        path.display(),
+                        self.enc.label(),
+                        self.eol.label()
+                    ));
                 }
                 if self.path.as_ref() != Some(&path) {
                     self.lang = Lang::from_path(&path);
@@ -478,7 +527,13 @@ impl HeMiPadApp {
                 true
             }
             Err(e) => {
-                self.fail(format!("{}: {e}", tr("The file cannot be saved", "Soubor nejde uložit")), Some(&path));
+                self.fail(
+                    format!(
+                        "{}: {e}",
+                        tr("The file cannot be saved", "Soubor nejde uložit")
+                    ),
+                    Some(&path),
+                );
                 false
             }
         }
@@ -500,7 +555,10 @@ impl HeMiPadApp {
                     .set_parent(&Parent(self.hwnd))
                     .set_title(tr("Open", "Otevřít"))
                     .add_filter(tr("All files (*.*)", "Všechny soubory (*.*)"), &["*"])
-                    .add_filter(tr("Text documents (*.txt)", "Textové dokumenty (*.txt)"), &["txt"]);
+                    .add_filter(
+                        tr("Text documents (*.txt)", "Textové dokumenty (*.txt)"),
+                        &["txt"],
+                    );
                 if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()) {
                     d = d.set_directory(dir);
                 }
@@ -518,7 +576,11 @@ impl HeMiPadApp {
     }
 
     fn toast(&mut self, text: impl Into<String>, tone: Tone) {
-        self.toast = Some(Toast { text: text.into(), tone, until: Instant::now() + Duration::from_secs(6) });
+        self.toast = Some(Toast {
+            text: text.into(),
+            tone,
+            until: Instant::now() + Duration::from_secs(6),
+        });
     }
 
     /// An error: shown, and written in the log (with the file it is about). Never with words of the text.
@@ -533,7 +595,13 @@ impl HeMiPadApp {
     /// Another HeMiPad window (empty or with a file); a message when it does not start.
     fn new_window(&mut self, file: Option<&Path>) {
         if let Err(e) = sys::new_window(file) {
-            self.fail(format!("{}: {e}", tr("A new window cannot be opened", "Nové okno nejde otevřít")), None);
+            self.fail(
+                format!(
+                    "{}: {e}",
+                    tr("A new window cannot be opened", "Nové okno nejde otevřít")
+                ),
+                None,
+            );
         }
     }
 
@@ -543,7 +611,13 @@ impl HeMiPadApp {
             Ok(()) => self.settings_failed = false,
             Err(e) if !self.settings_failed => {
                 self.settings_failed = true;
-                self.fail(format!("{}: {e}", tr("The settings cannot be saved", "Nastavení nejde uložit")), None);
+                self.fail(
+                    format!(
+                        "{}: {e}",
+                        tr("The settings cannot be saved", "Nastavení nejde uložit")
+                    ),
+                    None,
+                );
             }
             Err(_) => {}
         }
@@ -566,7 +640,10 @@ impl HeMiPadApp {
     /// Selects `r` (characters) and scrolls to it.
     fn select(&mut self, ctx: &egui::Context, r: Range<usize>) {
         let mut st = self.state(ctx);
-        st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(r.start), CCursor::new(r.end))));
+        st.cursor.set_char_range(Some(CCursorRange::two(
+            CCursor::new(r.start),
+            CCursor::new(r.end),
+        )));
         st.store(ctx, editor_id());
         self.selection = r;
         self.scroll_to_cursor = true;
@@ -581,7 +658,11 @@ impl HeMiPadApp {
         let b = char_range_to_bytes(&self.text, &r);
         self.text.replace_range(b, with);
         let end = r.start + with.chars().count();
-        let after = if select { CCursorRange::two(CCursor::new(r.start), CCursor::new(end)) } else { CCursorRange::one(CCursor::new(end)) };
+        let after = if select {
+            CCursorRange::two(CCursor::new(r.start), CCursor::new(end))
+        } else {
+            CCursorRange::one(CCursor::new(end))
+        };
         undoer.add_undo(&(after, self.text.clone()));
         st.set_undoer(undoer);
         st.cursor.set_char_range(Some(after));
@@ -605,22 +686,40 @@ impl HeMiPadApp {
         if !ctx.memory(|m| m.has_focus(editor_id())) {
             return;
         }
-        let sel = self.state(ctx).cursor.char_range().map(chars_of).unwrap_or(0..0);
+        let sel = self
+            .state(ctx)
+            .cursor
+            .char_range()
+            .map(chars_of)
+            .unwrap_or(0..0);
         let b0 = byte_at(&self.text, sel.start);
         let b1 = byte_at(&self.text, sel.end);
         let multi = self.text[b0..b1].contains('\n');
         let line_start = self.text[..b0].rfind('\n').map_or(0, |p| p + 1);
-        let lead: String = self.text[line_start..b0].chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+        let lead: String = self.text[line_start..b0]
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
         let unit = self.indent.clone();
         let mut block_tab = None;
         // replaced where they are, so keys typed in the same frame keep their order
         ctx.input_mut(|i| {
             i.events.retain_mut(|e| match e {
-                Event::Key { key: Key::Enter, pressed: true, modifiers, .. } if modifiers.is_none() || *modifiers == Modifiers::SHIFT => {
+                Event::Key {
+                    key: Key::Enter,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.is_none() || *modifiers == Modifiers::SHIFT => {
                     *e = Event::Paste(format!("\n{lead}"));
                     true
                 }
-                Event::Key { key: Key::Tab, pressed: true, modifiers, .. } if modifiers.is_none() || *modifiers == Modifiers::SHIFT => {
+                Event::Key {
+                    key: Key::Tab,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.is_none() || *modifiers == Modifiers::SHIFT => {
                     if multi || modifiers.shift {
                         block_tab = Some(modifiers.shift);
                         false
@@ -636,7 +735,13 @@ impl HeMiPadApp {
             {
                 // the whole lines of the selection
                 let ls = line_start;
-                let le = if b1 > b0 && self.text[..b1].ends_with('\n') { b1 - 1 } else { self.text[b1..].find('\n').map_or(self.text.len(), |p| b1 + p) };
+                let le = if b1 > b0 && self.text[..b1].ends_with('\n') {
+                    b1 - 1
+                } else {
+                    self.text[b1..]
+                        .find('\n')
+                        .map_or(self.text.len(), |p| b1 + p)
+                };
                 let block = &self.text[ls..le];
                 let new: Vec<String> = block
                     .split('\n')
@@ -645,7 +750,11 @@ impl HeMiPadApp {
                             if let Some(r) = l.strip_prefix('\t') {
                                 r.to_string()
                             } else {
-                                let n = l.chars().take_while(|c| *c == ' ').count().min(unit.len().max(1));
+                                let n = l
+                                    .chars()
+                                    .take_while(|c| *c == ' ')
+                                    .count()
+                                    .min(unit.len().max(1));
                                 l[n..].to_string()
                             }
                         } else if l.is_empty() {
@@ -672,7 +781,13 @@ impl HeMiPadApp {
         if query.is_empty() {
             return None;
         }
-        let fold = |c: char| if self.s.match_case { c } else { c.to_lowercase().next().unwrap_or(c) };
+        let fold = |c: char| {
+            if self.s.match_case {
+                c
+            } else {
+                c.to_lowercase().next().unwrap_or(c)
+            }
+        };
         let q: Vec<char> = query.chars().map(fold).collect();
         let hay: Vec<char> = self.text.chars().map(fold).collect();
         if q.len() > hay.len() {
@@ -683,17 +798,39 @@ impl HeMiPadApp {
         let wrap = self.s.wrap_around;
         if forward {
             let from = self.selection.end.min(last + 1);
-            (from..=last).find(|&i| at(i)).or_else(|| if wrap { (0..from.min(last + 1)).find(|&i| at(i)) } else { None })
+            (from..=last).find(|&i| at(i)).or_else(|| {
+                if wrap {
+                    (0..from.min(last + 1)).find(|&i| at(i))
+                } else {
+                    None
+                }
+            })
         } else {
             let to = self.selection.start.min(last + 1);
-            (0..to).rev().find(|&i| at(i)).or_else(|| if wrap { (to..=last).rev().find(|&i| at(i)) } else { None })
+            (0..to).rev().find(|&i| at(i)).or_else(|| {
+                if wrap {
+                    (to..=last).rev().find(|&i| at(i))
+                } else {
+                    None
+                }
+            })
         }
         .map(|i| i..i + q.len())
     }
 
     fn find_next(&mut self, ctx: &egui::Context, forward: bool) {
-        let Some(query) = self.find.as_ref().map(|f| f.query.clone()).filter(|q| !q.is_empty()) else {
-            self.find = Some(Find { query: self.selected_text().to_string(), replace: String::new(), show_replace: false, focus: true });
+        let Some(query) = self
+            .find
+            .as_ref()
+            .map(|f| f.query.clone())
+            .filter(|q| !q.is_empty())
+        else {
+            self.find = Some(Find {
+                query: self.selected_text().to_string(),
+                replace: String::new(),
+                show_replace: false,
+                focus: true,
+            });
             return;
         };
         match self.find_match(&query, forward) {
@@ -701,13 +838,20 @@ impl HeMiPadApp {
                 self.select(ctx, r.clone());
                 self.highlight = Some(r);
             }
-            None => self.toast(tr("Cannot find “{q}”.", "„{q}“ nelze najít.").replace("{q}", &query), Tone::Caution),
+            None => self.toast(
+                tr("Cannot find “{q}”.", "„{q}“ nelze najít.").replace("{q}", &query),
+                Tone::Caution,
+            ),
         }
     }
 
     fn matches_selection(&self, query: &str) -> bool {
         let sel = self.selected_text();
-        if self.s.match_case { sel == query } else { sel.to_lowercase() == query.to_lowercase() }
+        if self.s.match_case {
+            sel == query
+        } else {
+            sel.to_lowercase() == query.to_lowercase()
+        }
     }
 
     fn replace_one(&mut self, ctx: &egui::Context) {
@@ -729,13 +873,24 @@ impl HeMiPadApp {
         if q.is_empty() {
             return;
         }
-        let fold = |c: char| if self.s.match_case { c } else { c.to_lowercase().next().unwrap_or(c) };
+        let fold = |c: char| {
+            if self.s.match_case {
+                c
+            } else {
+                c.to_lowercase().next().unwrap_or(c)
+            }
+        };
         let qf: Vec<char> = q.chars().map(fold).collect();
         let chars: Vec<char> = self.text.chars().collect();
         let mut out = String::with_capacity(self.text.len());
         let (mut i, mut n) = (0, 0);
         while i < chars.len() {
-            if i + qf.len() <= chars.len() && chars[i..i + qf.len()].iter().map(|&c| fold(c)).eq(qf.iter().copied()) {
+            if i + qf.len() <= chars.len()
+                && chars[i..i + qf.len()]
+                    .iter()
+                    .map(|&c| fold(c))
+                    .eq(qf.iter().copied())
+            {
                 out.push_str(&r);
                 i += qf.len();
                 n += 1;
@@ -745,19 +900,28 @@ impl HeMiPadApp {
             }
         }
         if n == 0 {
-            self.toast(tr("Cannot find “{q}”.", "„{q}“ nelze najít.").replace("{q}", &q), Tone::Caution);
+            self.toast(
+                tr("Cannot find “{q}”.", "„{q}“ nelze najít.").replace("{q}", &q),
+                Tone::Caution,
+            );
             return;
         }
         let len = chars.len();
         self.edit(ctx, 0..len, &out, false);
         self.select(ctx, 0..0);
-        self.toast(tr("Replaced: {n}", "Nahrazeno: {n}").replace("{n}", &n.to_string()), Tone::Success);
+        self.toast(
+            tr("Replaced: {n}", "Nahrazeno: {n}").replace("{n}", &n.to_string()),
+            Tone::Success,
+        );
     }
 
     // ------------------------------------------------------------------ spelling
 
     fn spell_on(&self) -> bool {
-        self.s.spelling && self.lang.is_prose() && !self.spell_failed && self.text.len() <= spell::MAX_LEN
+        self.s.spelling
+            && self.lang.is_prose()
+            && !self.spell_failed
+            && self.text.len() <= spell::MAX_LEN
     }
 
     fn spell_tick(&mut self, ctx: &egui::Context) {
@@ -778,7 +942,11 @@ impl HeMiPadApp {
         }
         if let Some(w) = not_added {
             self.toast(
-                tr("“{w}” could not be added to the dictionary of Windows.", "„{w}“ se nepodařilo přidat do slovníku Windows.").replace("{w}", &w),
+                tr(
+                    "“{w}” could not be added to the dictionary of Windows.",
+                    "„{w}“ se nepodařilo přidat do slovníku Windows.",
+                )
+                .replace("{w}", &w),
                 Tone::Critical,
             );
         }
@@ -842,7 +1010,10 @@ impl HeMiPadApp {
             None => {
                 self.spell_failed = true;
                 self.toast(
-                    tr("Windows has no spell checking dictionary for Czech or English.", "Windows nemá slovník kontroly pravopisu pro češtinu ani angličtinu."),
+                    tr(
+                        "Windows has no spell checking dictionary for Czech or English.",
+                        "Windows nemá slovník kontroly pravopisu pro češtinu ani angličtinu.",
+                    ),
                     Tone::Caution,
                 );
                 false
@@ -869,7 +1040,11 @@ impl HeMiPadApp {
 
     /// The background of the window: transparent where Windows 11 shows Mica, else the color of the theme.
     fn backdrop(&self) -> Color32 {
-        if self.mica { Color32::TRANSPARENT } else { self.p.bg }
+        if self.mica {
+            Color32::TRANSPARENT
+        } else {
+            self.p.bg
+        }
     }
 
     fn font_px(&self) -> f32 {
@@ -932,15 +1107,33 @@ impl HeMiPadApp {
             ui.menu_button(tr("File", "Soubor"), |ui| {
                 ui.set_min_width(260.0);
                 item(ui, tr("New", "Nový"), "Ctrl+N", Act::New, acts);
-                item(ui, tr("New window", "Nové okno"), "Ctrl+Shift+N", Act::NewWindow, acts);
+                item(
+                    ui,
+                    tr("New window", "Nové okno"),
+                    "Ctrl+Shift+N",
+                    Act::NewWindow,
+                    acts,
+                );
                 item(ui, tr("Open…", "Otevřít…"), "Ctrl+O", Act::Open, acts);
                 item(ui, tr("Save", "Uložit"), "Ctrl+S", Act::Save, acts);
-                item(ui, tr("Save as…", "Uložit jako…"), "Ctrl+Shift+S", Act::SaveAs, acts);
+                item(
+                    ui,
+                    tr("Save as…", "Uložit jako…"),
+                    "Ctrl+Shift+S",
+                    Act::SaveAs,
+                    acts,
+                );
                 ui.separator();
                 ui.menu_button((blank(), tr("Print", "Tisk")), |ui| {
                     ui.set_min_width(220.0);
                     item(ui, tr("Print…", "Tisk…"), "Ctrl+P", Act::Print, acts);
-                    item(ui, tr("Page setup…", "Vzhled stránky…"), "", Act::PageSetup, acts);
+                    item(
+                        ui,
+                        tr("Page setup…", "Vzhled stránky…"),
+                        "",
+                        Act::PageSetup,
+                        acts,
+                    );
                 });
                 ui.separator();
                 item(ui, tr("Exit", "Konec"), "", Act::Exit, acts);
@@ -951,51 +1144,150 @@ impl HeMiPadApp {
                 item(ui, tr("Redo", "Znovu"), "Ctrl+Y", Act::Redo, acts);
                 ui.separator();
                 item_if(ui, has_sel, tr("Cut", "Vyjmout"), "Ctrl+X", Act::Cut, acts);
-                item_if(ui, has_sel, tr("Copy", "Kopírovat"), "Ctrl+C", Act::Copy, acts);
+                item_if(
+                    ui,
+                    has_sel,
+                    tr("Copy", "Kopírovat"),
+                    "Ctrl+C",
+                    Act::Copy,
+                    acts,
+                );
                 item(ui, tr("Paste", "Vložit"), "Ctrl+V", Act::Paste, acts);
                 item(ui, tr("Delete", "Odstranit"), "Del", Act::Delete, acts);
                 ui.separator();
                 item(ui, tr("Find…", "Najít…"), "Ctrl+F", Act::Find(false), acts);
-                item(ui, tr("Find next", "Najít další"), "F3", Act::FindNext(true), acts);
-                item(ui, tr("Find previous", "Najít předchozí"), "Shift+F3", Act::FindNext(false), acts);
-                item(ui, tr("Replace…", "Nahradit…"), "Ctrl+H", Act::Find(true), acts);
+                item(
+                    ui,
+                    tr("Find next", "Najít další"),
+                    "F3",
+                    Act::FindNext(true),
+                    acts,
+                );
+                item(
+                    ui,
+                    tr("Find previous", "Najít předchozí"),
+                    "Shift+F3",
+                    Act::FindNext(false),
+                    acts,
+                );
+                item(
+                    ui,
+                    tr("Replace…", "Nahradit…"),
+                    "Ctrl+H",
+                    Act::Find(true),
+                    acts,
+                );
                 item(ui, tr("Go to…", "Přejít na…"), "Ctrl+G", Act::GoTo, acts);
                 ui.separator();
-                item(ui, tr("Select all", "Vybrat vše"), "Ctrl+A", Act::SelectAll, acts);
-                item(ui, tr("Time/Date", "Čas a datum"), "F5", Act::TimeDate, acts);
+                item(
+                    ui,
+                    tr("Select all", "Vybrat vše"),
+                    "Ctrl+A",
+                    Act::SelectAll,
+                    acts,
+                );
+                item(
+                    ui,
+                    tr("Time/Date", "Čas a datum"),
+                    "F5",
+                    Act::TimeDate,
+                    acts,
+                );
             });
             // what is switched often
             ui.menu_button(tr("View", "Zobrazení"), |ui| {
                 ui.set_min_width(280.0);
                 ui.menu_button((blank(), tr("Zoom", "Lupa")), |ui| {
                     ui.set_min_width(240.0);
-                    item(ui, tr("Zoom in", "Přiblížit"), "Ctrl+Plus", Act::Zoom(1), acts);
-                    item(ui, tr("Zoom out", "Oddálit"), "Ctrl+Minus", Act::Zoom(-1), acts);
-                    item(ui, tr("Restore default", "Obnovit výchozí"), "Ctrl+0", Act::Zoom(0), acts);
+                    item(
+                        ui,
+                        tr("Zoom in", "Přiblížit"),
+                        "Ctrl+Plus",
+                        Act::Zoom(1),
+                        acts,
+                    );
+                    item(
+                        ui,
+                        tr("Zoom out", "Oddálit"),
+                        "Ctrl+Minus",
+                        Act::Zoom(-1),
+                        acts,
+                    );
+                    item(
+                        ui,
+                        tr("Restore default", "Obnovit výchozí"),
+                        "Ctrl+0",
+                        Act::Zoom(0),
+                        acts,
+                    );
                 });
-                if check_item(ui, &p, self.s.word_wrap, tr("Word wrap", "Zalamování řádků"), "Alt+Z") {
+                if check_item(
+                    ui,
+                    &p,
+                    self.s.word_wrap,
+                    tr("Word wrap", "Zalamování řádků"),
+                    "Alt+Z",
+                ) {
                     acts.push(Act::WordWrap);
                 }
-                if check_item(ui, &p, self.s.status_bar, tr("Status bar", "Stavový řádek"), "") {
+                if check_item(
+                    ui,
+                    &p,
+                    self.s.status_bar,
+                    tr("Status bar", "Stavový řádek"),
+                    "",
+                ) {
                     acts.push(Act::StatusBar);
                 }
-                if check_item(ui, &p, self.s.line_numbers, tr("Line numbers", "Čísla řádků"), "Ctrl+L") {
+                if check_item(
+                    ui,
+                    &p,
+                    self.s.line_numbers,
+                    tr("Line numbers", "Čísla řádků"),
+                    "Ctrl+L",
+                ) {
                     acts.push(Act::LineNumbers);
                 }
-                if check_item(ui, &p, self.s.syntax, tr("Colors (JSON, YAML, XML…)", "Barvy (JSON, YAML, XML…)"), "") {
+                if check_item(
+                    ui,
+                    &p,
+                    self.s.syntax,
+                    tr("Colors (JSON, YAML, XML…)", "Barvy (JSON, YAML, XML…)"),
+                    "",
+                ) {
                     acts.push(Act::Syntax);
                 }
                 // the languages are known only while the checker runs (it is started only when needed)
                 let tip = match &self.spell {
-                    Some(sp) => format!("{}: {}", tr("Dictionaries of Windows", "Slovníky Windows"), sp.langs.join(", ")),
-                    None if self.spell_failed => tr("Windows has no spell checking dictionary for Czech or English.", "Windows nemá slovník kontroly pravopisu pro češtinu ani angličtinu.").to_string(),
-                    None => tr("Czech and English, with the dictionaries of Windows.", "Čeština a angličtina, se slovníky Windows.").to_string(),
+                    Some(sp) => format!(
+                        "{}: {}",
+                        tr("Dictionaries of Windows", "Slovníky Windows"),
+                        sp.langs.join(", ")
+                    ),
+                    None if self.spell_failed => tr(
+                        "Windows has no spell checking dictionary for Czech or English.",
+                        "Windows nemá slovník kontroly pravopisu pro češtinu ani angličtinu.",
+                    )
+                    .to_string(),
+                    None => tr(
+                        "Czech and English, with the dictionaries of Windows.",
+                        "Čeština a angličtina, se slovníky Windows.",
+                    )
+                    .to_string(),
                 };
-                let resp = ui.add(egui::Button::new((
-                    RichText::new(CHECK.to_string()).font(theme::icon(12.0)).color(if self.s.spelling { p.text } else { Color32::TRANSPARENT }),
-                    tr("Spell check", "Kontrola pravopisu"),
-                ))
-                .shortcut_text(RichText::new("F7").size(12.0)));
+                let resp = ui.add(
+                    egui::Button::new((
+                        RichText::new(CHECK.to_string())
+                            .font(theme::icon(12.0))
+                            .color(if self.s.spelling {
+                                p.text
+                            } else {
+                                Color32::TRANSPARENT
+                            }),
+                        tr("Spell check", "Kontrola pravopisu"),
+                    ))
+                    .shortcut_text(RichText::new("F7").size(12.0)),
+                );
                 if resp.on_hover_text(tip).clicked() {
                     acts.push(Act::Spelling);
                 }
@@ -1003,10 +1295,15 @@ impl HeMiPadApp {
             // what is set once – appearance, language, File Explorer, About – under the gear on the right,
             // as the settings of Windows 11 apps
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            // the settings open in the whole window (as in HeMi Launcher)
-            if Btn::new("").icon(glyph::SETTINGS).subtle().show(ui, &p).clicked() {
-                acts.push(Act::About(true));
-            }
+                // the settings open in the whole window (as in HeMi Launcher)
+                if Btn::new("")
+                    .icon(glyph::SETTINGS)
+                    .subtle()
+                    .show(ui, &p)
+                    .clicked()
+                {
+                    acts.push(Act::About(true));
+                }
             });
         });
     }
@@ -1025,8 +1322,22 @@ impl HeMiPadApp {
         };
         ui.horizontal(|ui| {
             ui.set_min_height(34.0);
-            let tip = if f.show_replace { tr("Hide replace", "Skrýt nahrazení") } else { tr("Replace", "Nahradit") };
-            if Btn::new("").icon(if f.show_replace { glyph::CHEVRON_DOWN } else { glyph::CHEVRON_RIGHT }).subtle().tip(tip).show(ui, &p).clicked() {
+            let tip = if f.show_replace {
+                tr("Hide replace", "Skrýt nahrazení")
+            } else {
+                tr("Replace", "Nahradit")
+            };
+            if Btn::new("")
+                .icon(if f.show_replace {
+                    glyph::CHEVRON_DOWN
+                } else {
+                    glyph::CHEVRON_RIGHT
+                })
+                .subtle()
+                .tip(tip)
+                .show(ui, &p)
+                .clicked()
+            {
                 f.show_replace = !f.show_replace;
             }
             let r = field(ui, &mut f.query, tr("Find", "Najít"), find_field_id());
@@ -1038,17 +1349,38 @@ impl HeMiPadApp {
                 acts.push(Act::FindNext(!ui.input(|i| i.modifiers.shift)));
                 r.request_focus();
             }
-            if Btn::new("").icon(glyph::DOWN).subtle().tip(tr("Find next (F3)", "Najít další (F3)")).show(ui, &p).clicked() {
+            if Btn::new("")
+                .icon(glyph::DOWN)
+                .subtle()
+                .tip(tr("Find next (F3)", "Najít další (F3)"))
+                .show(ui, &p)
+                .clicked()
+            {
                 acts.push(Act::FindNext(true));
             }
-            if Btn::new("").icon(glyph::UP).subtle().tip(tr("Find previous (Shift+F3)", "Najít předchozí (Shift+F3)")).show(ui, &p).clicked() {
+            if Btn::new("")
+                .icon(glyph::UP)
+                .subtle()
+                .tip(tr("Find previous (Shift+F3)", "Najít předchozí (Shift+F3)"))
+                .show(ui, &p)
+                .clicked()
+            {
                 acts.push(Act::FindNext(false));
             }
             ui.add_space(6.0);
-            ui.checkbox(&mut self.s.match_case, tr("Match case", "Rozlišovat malá a velká písmena"));
+            ui.checkbox(
+                &mut self.s.match_case,
+                tr("Match case", "Rozlišovat malá a velká písmena"),
+            );
             ui.checkbox(&mut self.s.wrap_around, tr("Wrap around", "Hledat dokola"));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if Btn::new("").icon(glyph::CLOSE).subtle().tip(tr("Close (Esc)", "Zavřít (Esc)")).show(ui, &p).clicked() {
+                if Btn::new("")
+                    .icon(glyph::CLOSE)
+                    .subtle()
+                    .tip(tr("Close (Esc)", "Zavřít (Esc)"))
+                    .show(ui, &p)
+                    .clicked()
+                {
                     acts.push(Act::CloseFind);
                 }
             });
@@ -1057,7 +1389,12 @@ impl HeMiPadApp {
             ui.horizontal(|ui| {
                 ui.set_min_height(34.0);
                 ui.add_space(40.0);
-                let r = field(ui, &mut f.replace, tr("Replace with", "Nahradit čím"), Id::unique("hemipad-replace"));
+                let r = field(
+                    ui,
+                    &mut f.replace,
+                    tr("Replace with", "Nahradit čím"),
+                    Id::unique("hemipad-replace"),
+                );
                 if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     acts.push(Act::ReplaceOne);
                     r.request_focus();
@@ -1065,7 +1402,10 @@ impl HeMiPadApp {
                 if Btn::new(tr("Replace", "Nahradit")).show(ui, &p).clicked() {
                     acts.push(Act::ReplaceOne);
                 }
-                if Btn::new(tr("Replace all", "Nahradit vše")).show(ui, &p).clicked() {
+                if Btn::new(tr("Replace all", "Nahradit vše"))
+                    .show(ui, &p)
+                    .clicked()
+                {
                     acts.push(Act::ReplaceAll);
                 }
             });
@@ -1084,7 +1424,11 @@ impl HeMiPadApp {
                 key: (self.rev, cur),
                 line: before.bytes().filter(|&c| c == b'\n').count() + 1,
                 col: before[line_start..].chars().count() + 1,
-                chars: if self.stats.key.0 == self.rev { self.stats.chars } else { self.text.chars().count() },
+                chars: if self.stats.key.0 == self.rev {
+                    self.stats.chars
+                } else {
+                    self.text.chars().count()
+                },
             };
         }
         let small = |t: String| RichText::new(t).size(12.0).color(p.text2);
@@ -1096,32 +1440,66 @@ impl HeMiPadApp {
             let w = &mut ui.visuals_mut().widgets;
             w.inactive.weak_bg_fill = Color32::TRANSPARENT;
             w.inactive.bg_stroke = Stroke::NONE;
-            ui.label(small(tr("Ln {l}, Col {c}", "Ř {l}, Sl {c}").replace("{l}", &self.stats.line.to_string()).replace("{c}", &self.stats.col.to_string())));
+            ui.label(small(
+                tr("Ln {l}, Col {c}", "Ř {l}, Sl {c}")
+                    .replace("{l}", &self.stats.line.to_string())
+                    .replace("{c}", &self.stats.col.to_string()),
+            ));
             sep(ui, &p);
             let n = group_digits(self.stats.chars);
             let chars = if self.selection.is_empty() {
                 tr(
-                    plural(self.stats.chars, "{n} character", "{n} characters", "{n} characters"),
+                    plural(
+                        self.stats.chars,
+                        "{n} character",
+                        "{n} characters",
+                        "{n} characters",
+                    ),
                     plural(self.stats.chars, "{n} znak", "{n} znaky", "{n} znaků"),
                 )
                 .replace("{n}", &n)
             } else {
                 tr(
-                    plural(self.stats.chars, "{s} of {n} character", "{s} of {n} characters", "{s} of {n} characters"),
-                    plural(self.stats.chars, "{s} z {n} znaku", "{s} z {n} znaků", "{s} z {n} znaků"),
+                    plural(
+                        self.stats.chars,
+                        "{s} of {n} character",
+                        "{s} of {n} characters",
+                        "{s} of {n} characters",
+                    ),
+                    plural(
+                        self.stats.chars,
+                        "{s} z {n} znaku",
+                        "{s} z {n} znaků",
+                        "{s} z {n} znaků",
+                    ),
                 )
-                .replace("{s}", &group_digits(self.selection.len())).replace("{n}", &n)
+                .replace("{s}", &group_digits(self.selection.len()))
+                .replace("{n}", &n)
             };
             ui.label(small(chars));
             if self.spell_on() && self.wrong_rev == self.rev && !self.wrong.is_empty() {
                 sep(ui, &p);
-                ui.label(RichText::new(tr("{n} misspelled", plural(self.wrong.len(), "{n} chyba", "{n} chyby", "{n} chyb")).replace("{n}", &self.wrong.len().to_string())).size(12.0).color(p.critical));
+                ui.label(
+                    RichText::new(
+                        tr(
+                            "{n} misspelled",
+                            plural(self.wrong.len(), "{n} chyba", "{n} chyby", "{n} chyb"),
+                        )
+                        .replace("{n}", &self.wrong.len().to_string()),
+                    )
+                    .size(12.0)
+                    .color(p.critical),
+                );
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(6.0);
                 ui.menu_button(small(self.enc.label().to_string()), |ui| {
                     ui.set_min_width(180.0);
-                    ui.label(RichText::new(tr("Save with encoding", "Uložit v kódování")).size(12.0).color(p.text2));
+                    ui.label(
+                        RichText::new(tr("Save with encoding", "Uložit v kódování"))
+                            .size(12.0)
+                            .color(p.text2),
+                    );
                     for e in Encoding::ALL {
                         if check_item(ui, &p, self.enc == e, e.label(), "") {
                             acts.push(Act::Encoding(e));
@@ -1142,12 +1520,33 @@ impl HeMiPadApp {
                 .response
                 .on_hover_text(tr("Line endings", "Konce řádků"));
                 sep(ui, &p);
-                ui.menu_button(small(format!("{} %", (self.s.zoom * 100.0).round())), |ui| {
-                    ui.set_min_width(200.0);
-                    item(ui, tr("Zoom in", "Přiblížit"), "Ctrl+Plus", Act::Zoom(1), acts);
-                    item(ui, tr("Zoom out", "Oddálit"), "Ctrl+Minus", Act::Zoom(-1), acts);
-                    item(ui, tr("Restore default", "Obnovit výchozí"), "Ctrl+0", Act::Zoom(0), acts);
-                })
+                ui.menu_button(
+                    small(format!("{} %", (self.s.zoom * 100.0).round())),
+                    |ui| {
+                        ui.set_min_width(200.0);
+                        item(
+                            ui,
+                            tr("Zoom in", "Přiblížit"),
+                            "Ctrl+Plus",
+                            Act::Zoom(1),
+                            acts,
+                        );
+                        item(
+                            ui,
+                            tr("Zoom out", "Oddálit"),
+                            "Ctrl+Minus",
+                            Act::Zoom(-1),
+                            acts,
+                        );
+                        item(
+                            ui,
+                            tr("Restore default", "Obnovit výchozí"),
+                            "Ctrl+0",
+                            Act::Zoom(0),
+                            acts,
+                        );
+                    },
+                )
                 .response
                 .on_hover_text(tr("Zoom", "Lupa"));
                 sep(ui, &p);
@@ -1164,7 +1563,11 @@ impl HeMiPadApp {
         let px = self.font_px();
         let font = theme::editor(px);
         let wrap = self.s.word_wrap;
-        let lang = if self.s.syntax { self.lang } else { Lang::Plain };
+        let lang = if self.s.syntax {
+            self.lang
+        } else {
+            Lang::Plain
+        };
         let colors = Colors::new(p.light, p.text, p.text2);
 
         let full = ui.available_rect_before_wrap();
@@ -1181,9 +1584,27 @@ impl HeMiPadApp {
         ui.painter().rect_filled(full, CARD_RADIUS, p.card);
         if gutter_w > 0.0 {
             let r = CARD_RADIUS;
-            ui.painter().rect_filled(gutter, CornerRadius { nw: r, sw: r, ne: 0, se: 0 }, if p.light { p.bg } else { p.dialog_foot.gamma_multiply(0.5) });
+            ui.painter().rect_filled(
+                gutter,
+                CornerRadius {
+                    nw: r,
+                    sw: r,
+                    ne: 0,
+                    se: 0,
+                },
+                if p.light {
+                    p.bg
+                } else {
+                    p.dialog_foot.gamma_multiply(0.5)
+                },
+            );
         }
-        ui.painter().rect_stroke(full, CARD_RADIUS, Stroke::new(1.0, p.card_stroke), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            full,
+            CARD_RADIUS,
+            Stroke::new(1.0, p.card_stroke),
+            egui::StrokeKind::Inside,
+        );
 
         let cache = &mut self.galley;
         let key_extra = {
@@ -1195,7 +1616,8 @@ impl HeMiPadApp {
         let mut layouter = |ui: &egui::Ui, buf: &dyn TextBuffer, wrap_width: f32| -> Arc<Galley> {
             let text = buf.as_str();
             let width = if wrap { wrap_width } else { f32::INFINITY };
-            let key = hash(text) ^ key_extra.rotate_left(17) ^ (width.to_bits() as u64).rotate_left(41);
+            let key =
+                hash(text) ^ key_extra.rotate_left(17) ^ (width.to_bits() as u64).rotate_left(41);
             if let Some((k, g)) = cache.as_ref()
                 && *k == key
             {
@@ -1218,14 +1640,22 @@ impl HeMiPadApp {
                 let out = egui::TextEdit::multiline(&mut self.text)
                     .id(editor_id())
                     .font(font.clone())
-                    .frame(egui::Frame::new().inner_margin(Margin { left: 10, right: 10, top: 8, bottom: 8 }))
+                    .frame(egui::Frame::new().inner_margin(Margin {
+                        left: 10,
+                        right: 10,
+                        top: 8,
+                        bottom: 8,
+                    }))
                     .desired_width(if wrap { size.x } else { f32::INFINITY })
                     .min_size(size)
                     .lock_focus(true)
                     .layouter(&mut layouter)
                     .show(ui);
                 if scroll_to && let Some(c) = out.state.cursor.char_range() {
-                    let r = out.galley.pos_from_cursor(c.primary).translate(out.galley_pos.to_vec2());
+                    let r = out
+                        .galley
+                        .pos_from_cursor(c.primary)
+                        .translate(out.galley_pos.to_vec2());
                     ui.scroll_to_rect(r.expand2(vec2(40.0, 0.0)), Some(Align::Center));
                 }
                 out
@@ -1263,7 +1693,13 @@ impl HeMiPadApp {
             if r.bottom() >= area.top() {
                 if gutter_w > 0.0 && new_line {
                     let color = if line == cur_line { p.text2 } else { p.text3 };
-                    gpainter.text(pos2(gutter.right() - 12.0, r.top()), Align2::RIGHT_TOP, line.to_string(), font.clone(), color);
+                    gpainter.text(
+                        pos2(gutter.right() - 12.0, r.top()),
+                        Align2::RIGHT_TOP,
+                        line.to_string(),
+                        font.clone(),
+                        color,
+                    );
                 }
                 if show_wrong {
                     while wi < self.wrong.len() && self.wrong[wi].end <= ch {
@@ -1290,9 +1726,17 @@ impl HeMiPadApp {
             }
         }
         if !focused && let Some(h) = &self.highlight {
-            let a = galley.pos_from_cursor(CCursor::new(h.start)).translate(origin.to_vec2());
-            let b = galley.pos_from_cursor(CCursor::new(h.end)).translate(origin.to_vec2());
-            let rect = if (a.top() - b.top()).abs() < 1.0 { Rect::from_min_max(a.min, pos2(b.min.x, a.max.y)) } else { Rect::from_min_max(a.min, pos2(area.right(), a.max.y)) };
+            let a = galley
+                .pos_from_cursor(CCursor::new(h.start))
+                .translate(origin.to_vec2());
+            let b = galley
+                .pos_from_cursor(CCursor::new(h.end))
+                .translate(origin.to_vec2());
+            let rect = if (a.top() - b.top()).abs() < 1.0 {
+                Rect::from_min_max(a.min, pos2(b.min.x, a.max.y))
+            } else {
+                Rect::from_min_max(a.min, pos2(area.right(), a.max.y))
+            };
             painter.rect_filled(rect, 2.0, p.accent.gamma_multiply(0.4));
         }
 
@@ -1302,7 +1746,13 @@ impl HeMiPadApp {
             self.suggestions = None;
             if let Some(pos) = resp.interact_pointer_pos() {
                 let c = galley.cursor_from_pos(pos - origin).index.0;
-                if show_wrong && let Some(w) = self.wrong.iter().find(|w| w.start <= c && c <= w.end).cloned() {
+                if show_wrong
+                    && let Some(w) = self
+                        .wrong
+                        .iter()
+                        .find(|w| w.start <= c && c <= w.end)
+                        .cloned()
+                {
                     let b = char_range_to_bytes(&self.text, &w);
                     let word = self.text[b].to_string();
                     if self.ensure_spell(&ctx)
@@ -1322,10 +1772,18 @@ impl HeMiPadApp {
                 match &self.suggestions {
                     Some((w, list)) if w == word => {
                         if list.is_empty() {
-                            ui.label(RichText::new(tr("No suggestions", "Žádné návrhy")).color(p.text2));
+                            ui.label(
+                                RichText::new(tr("No suggestions", "Žádné návrhy")).color(p.text2),
+                            );
                         }
                         for s in list {
-                            if ui.add(egui::Button::new((blank(), RichText::new(s).font(theme::semibold(14.0))))).clicked() {
+                            if ui
+                                .add(egui::Button::new((
+                                    blank(),
+                                    RichText::new(s).font(theme::semibold(14.0)),
+                                )))
+                                .clicked()
+                            {
                                 acts.push(Act::SpellReplace(range.clone(), s.clone()));
                             }
                         }
@@ -1344,17 +1802,43 @@ impl HeMiPadApp {
                 {
                     acts.push(Act::SpellAdd(word.clone()));
                 }
-                item(ui, tr("Ignore", "Ignorovat"), "", Act::SpellIgnore(word.clone()), acts);
+                item(
+                    ui,
+                    tr("Ignore", "Ignorovat"),
+                    "",
+                    Act::SpellIgnore(word.clone()),
+                    acts,
+                );
                 ui.separator();
             }
             item(ui, tr("Undo", "Zpět"), "Ctrl+Z", Act::Undo, acts);
             ui.separator();
             item_if(ui, has_sel, tr("Cut", "Vyjmout"), "Ctrl+X", Act::Cut, acts);
-            item_if(ui, has_sel, tr("Copy", "Kopírovat"), "Ctrl+C", Act::Copy, acts);
+            item_if(
+                ui,
+                has_sel,
+                tr("Copy", "Kopírovat"),
+                "Ctrl+C",
+                Act::Copy,
+                acts,
+            );
             item(ui, tr("Paste", "Vložit"), "Ctrl+V", Act::Paste, acts);
-            item_if(ui, has_sel, tr("Delete", "Odstranit"), "Del", Act::Delete, acts);
+            item_if(
+                ui,
+                has_sel,
+                tr("Delete", "Odstranit"),
+                "Del",
+                Act::Delete,
+                acts,
+            );
             ui.separator();
-            item(ui, tr("Select all", "Vybrat vše"), "Ctrl+A", Act::SelectAll, acts);
+            item(
+                ui,
+                tr("Select all", "Vybrat vše"),
+                "Ctrl+A",
+                Act::SelectAll,
+                acts,
+            );
         });
     }
 
@@ -1363,11 +1847,20 @@ impl HeMiPadApp {
         let p = self.p;
         ui.horizontal(|ui| {
             ui.set_min_height(40.0);
-            if Btn::new("").icon(glyph::BACK).subtle().show(ui, &p).clicked() {
+            if Btn::new("")
+                .icon(glyph::BACK)
+                .subtle()
+                .show(ui, &p)
+                .clicked()
+            {
                 acts.push(Act::About(false));
             }
             ui.add_space(4.0);
-            ui.label(RichText::new(tr("Settings", "Nastavení")).font(theme::display(28.0)).color(p.text));
+            ui.label(
+                RichText::new(tr("Settings", "Nastavení"))
+                    .font(theme::display(28.0))
+                    .color(p.text),
+            );
         });
     }
 
@@ -1385,15 +1878,26 @@ impl HeMiPadApp {
         };
         section(ui, &p, tr("Appearance", "Vzhled"));
         row(ui, tr("Theme", "Motiv"), &mut |ui| {
-            let items = [tr("Automatic", "Automaticky"), tr("Light", "Světlý"), tr("Dark", "Tmavý")];
+            let items = [
+                tr("Automatic", "Automaticky"),
+                tr("Light", "Světlý"),
+                tr("Dark", "Tmavý"),
+            ];
             if let Some(i) = dropdown(ui, &p, self.s.theme as usize, &items, 220.0) {
                 acts.push(Act::Theme(i as u8));
             }
         });
-        let langs = [i18n::Choice::Windows, i18n::Choice::English, i18n::Choice::Czech];
+        let langs = [
+            i18n::Choice::Windows,
+            i18n::Choice::English,
+            i18n::Choice::Czech,
+        ];
         row(ui, tr("Language", "Jazyk"), &mut |ui| {
             let items = [tr("Automatic", "Automaticky"), "English", "Čeština"];
-            let current = langs.iter().position(|c| *c == self.s.language).unwrap_or(0);
+            let current = langs
+                .iter()
+                .position(|c| *c == self.s.language)
+                .unwrap_or(0);
             if let Some(i) = dropdown(ui, &p, current, &items, 220.0) {
                 acts.push(Act::UiLang(langs[i]));
             }
@@ -1401,25 +1905,84 @@ impl HeMiPadApp {
         ui.add_space(14.0);
         section(ui, &p, tr("File Explorer", "Průzkumník souborů"));
         row(ui, tr("Context menu", "Kontextová nabídka"), &mut |ui| {
-            ui.label(RichText::new(if self.shell_menu { tr("On", "Zapnuto") } else { tr("Off", "Vypnuto") }).size(14.0).color(p.text));
+            ui.label(
+                RichText::new(if self.shell_menu {
+                    tr("On", "Zapnuto")
+                } else {
+                    tr("Off", "Vypnuto")
+                })
+                .size(14.0)
+                .color(p.text),
+            );
             if toggle(ui, &p, self.shell_menu).clicked() {
                 acts.push(Act::ShellMenu);
             }
         });
+        // Windows 11: the item is under "Show more options" – the full menu of Windows 10 offered instead
+        if self.win11 {
+            row(
+                ui,
+                tr(
+                    "Full menu (as in Windows 10)",
+                    "Celá nabídka (jako ve Windows 10)",
+                ),
+                &mut |ui| {
+                    ui.label(
+                        RichText::new(if self.classic_on {
+                            tr("On", "Zapnuto")
+                        } else {
+                            tr("Off", "Vypnuto")
+                        })
+                        .size(14.0)
+                        .color(p.text),
+                    );
+                    if toggle(ui, &p, self.classic_on)
+                    .on_hover_text(tr(
+                        "All items at once, without “Show more options” – also those of other apps. For your account; applies after the next sign-in.",
+                        "Všechny položky hned, bez „Zobrazit další možnosti“ – i ty z jiných aplikací. Pro tvůj účet; projeví se po dalším přihlášení.",
+                    ))
+                    .clicked()
+                {
+                    acts.push(Act::ToggleClassic);
+                }
+                },
+            );
+        }
         ui.add_space(14.0);
         section(ui, &p, tr("Troubleshooting", "Řešení problémů"));
         row(ui, tr("Logging", "Logování"), &mut |ui| {
-            ui.label(RichText::new(if self.s.logging { tr("On", "Zapnuto") } else { tr("Off", "Vypnuto") }).size(14.0).color(p.text));
+            ui.label(
+                RichText::new(if self.s.logging {
+                    tr("On", "Zapnuto")
+                } else {
+                    tr("Off", "Vypnuto")
+                })
+                .size(14.0)
+                .color(p.text),
+            );
             if toggle(ui, &p, self.s.logging).clicked() {
                 acts.push(Act::Logging);
             }
         });
         let items = [
-            (tr("Open log", "Otevřít log"), tr("one log a day – opened and saved files (paths only, never the text) and errors", "jeden log za den – otevřené a uložené soubory (jen cesty, nikdy text) a chyby")),
-            (tr("Open settings folder", "Otevřít složku nastavení"), r"%AppData%\HeMi\HeMiPad"),
+            (
+                tr("Open log", "Otevřít log"),
+                tr(
+                    "one log a day – opened and saved files (paths only, never the text) and errors",
+                    "jeden log za den – otevřené a uložené soubory (jen cesty, nikdy text) a chyby",
+                ),
+            ),
+            (
+                tr("Open app folder", "Otevřít složku aplikace"),
+                r"%AppData%\HeMi\HeMiPad",
+            ),
         ];
         if let Some(i) = card(ui, &p, |ui| crate::widgets::button_row(ui, &p, &items)) {
-            acts.push(if i == 0 { Act::OpenLog } else { Act::OpenSettingsFolder });
+            acts.push(if i == 0 {
+                Act::OpenLog
+            } else {
+                Act::OpenSettingsFolder
+            });
         }
         ui.add_space(14.0);
         self.about_page(ui, acts);
@@ -1444,9 +2007,12 @@ impl HeMiPadApp {
         value(ui, tr("Version", "Verze"), env!("CARGO_PKG_VERSION"));
         // the links side by side in one card (they wrap in the small window)
         let mut links: Vec<(&str, Act)> = vec![
-            (tr("Project on GitHub", "Projekt na GitHubu"), Act::OpenUrl(PROJECT)),
+            (tr("GitHub", "GitHub"), Act::OpenUrl(PROJECT)),
             (tr("What’s new", "Co je nového"), Act::OpenUrl(RELEASES)),
-            (tr("Report a problem", "Nahlásit problém"), Act::OpenUrl(CONTACT)),
+            (
+                tr("Report a problem", "Nahlásit problém"),
+                Act::OpenUrl(CONTACT),
+            ),
             (tr("Licenses", "Licence"), Act::Licences),
         ];
         // HeMi Launcher on this PC: the updates are its job
@@ -1516,12 +2082,23 @@ impl HeMiPadApp {
         };
         let buttons: Vec<&str> = match d {
             Dialog::NoPrinter => vec![tr("OK", "OK")],
-            Dialog::SaveChanges(_) => vec![tr("Save", "Uložit"), tr("Don’t save", "Neukládat"), tr("Cancel", "Zrušit")],
-            Dialog::Reload => vec![tr("Reload", "Načíst znovu"), tr("Keep my version", "Ponechat moji verzi")],
+            Dialog::SaveChanges(_) => vec![
+                tr("Save", "Uložit"),
+                tr("Don’t save", "Neukládat"),
+                tr("Cancel", "Zrušit"),
+            ],
+            Dialog::Reload => vec![
+                tr("Reload", "Načíst znovu"),
+                tr("Keep my version", "Ponechat moji verzi"),
+            ],
             Dialog::GoTo(_) => vec![tr("Go to", "Přejít"), tr("Cancel", "Zrušit")],
             Dialog::BigFile(..) => vec![tr("Open", "Otevřít"), tr("Cancel", "Zrušit")],
             Dialog::Overwrite(..) => vec![tr("Overwrite", "Přepsat"), tr("Cancel", "Zrušit")],
-            Dialog::Lossy(..) => vec![tr("Save as UTF-8", "Uložit v UTF-8"), tr("Save anyway", "Přesto uložit"), tr("Cancel", "Zrušit")],
+            Dialog::Lossy(..) => vec![
+                tr("Save as UTF-8", "Uložit v UTF-8"),
+                tr("Save anyway", "Přesto uložit"),
+                tr("Cancel", "Zrušit"),
+            ],
         };
         let mut choice: Option<usize> = None;
         let frame = egui::Frame::new()
@@ -1530,45 +2107,78 @@ impl HeMiPadApp {
             .corner_radius(8)
             .shadow(ctx.global_style().visuals.window_shadow);
         let lines = self.lines;
-        let modal = egui::Modal::new(Id::unique("hemipad-dialog")).backdrop_color(p.smoke).frame(frame).show(ctx, |ui| {
-            let width = 440.0;
-            ui.set_width(width);
-            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-            egui::Frame::new().inner_margin(Margin { left: 24, right: 24, top: 22, bottom: 24 }).show(ui, |ui| {
-                ui.set_width(width - 48.0);
-                ui.label(RichText::new(&title).font(theme::semibold(20.0)).color(p.text));
-                ui.add_space(12.0);
-                if let Dialog::GoTo(n) = d {
-                    ui.label(RichText::new(tr("Line number (1 – {n}):", "Číslo řádku (1 – {n}):").replace("{n}", &lines.to_string())).color(p.text));
-                    ui.add_space(6.0);
-                    let r = ui.add(egui::TextEdit::singleline(n).desired_width(width - 48.0).margin(Margin::symmetric(8, 6)));
-                    r.request_focus();
-                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                        choice = Some(0);
-                    }
-                } else {
-                    ui.add(egui::Label::new(RichText::new(&text).size(14.0).color(p.text)).wrap());
-                }
-            });
-            egui::Frame::new()
-                .fill(p.dialog_foot)
-                .corner_radius(CornerRadius { nw: 0, ne: 0, sw: 8, se: 8 })
-                .inner_margin(Margin::same(24))
-                .show(ui, |ui| {
-                    ui.set_width(width - 48.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        let w = (width - 48.0 - 8.0 * (buttons.len() - 1) as f32) / buttons.len() as f32;
-                        for (i, b) in buttons.iter().enumerate() {
-                            let btn = Btn::new(b).width(w);
-                            let btn = if i == 0 { btn.accent() } else { btn };
-                            if btn.show(ui, &p).clicked() {
-                                choice = Some(i);
+        let modal = egui::Modal::new(Id::unique("hemipad-dialog"))
+            .backdrop_color(p.smoke)
+            .frame(frame)
+            .show(ctx, |ui| {
+                let width = 440.0;
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                egui::Frame::new()
+                    .inner_margin(Margin {
+                        left: 24,
+                        right: 24,
+                        top: 22,
+                        bottom: 24,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(width - 48.0);
+                        ui.label(
+                            RichText::new(&title)
+                                .font(theme::semibold(20.0))
+                                .color(p.text),
+                        );
+                        ui.add_space(12.0);
+                        if let Dialog::GoTo(n) = d {
+                            ui.label(
+                                RichText::new(
+                                    tr("Line number (1 – {n}):", "Číslo řádku (1 – {n}):")
+                                        .replace("{n}", &lines.to_string()),
+                                )
+                                .color(p.text),
+                            );
+                            ui.add_space(6.0);
+                            let r = ui.add(
+                                egui::TextEdit::singleline(n)
+                                    .desired_width(width - 48.0)
+                                    .margin(Margin::symmetric(8, 6)),
+                            );
+                            r.request_focus();
+                            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                choice = Some(0);
                             }
+                        } else {
+                            ui.add(
+                                egui::Label::new(RichText::new(&text).size(14.0).color(p.text))
+                                    .wrap(),
+                            );
                         }
                     });
-                });
-        });
+                egui::Frame::new()
+                    .fill(p.dialog_foot)
+                    .corner_radius(CornerRadius {
+                        nw: 0,
+                        ne: 0,
+                        sw: 8,
+                        se: 8,
+                    })
+                    .inner_margin(Margin::same(24))
+                    .show(ui, |ui| {
+                        ui.set_width(width - 48.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let w = (width - 48.0 - 8.0 * (buttons.len() - 1) as f32)
+                                / buttons.len() as f32;
+                            for (i, b) in buttons.iter().enumerate() {
+                                let btn = Btn::new(b).width(w);
+                                let btn = if i == 0 { btn.accent() } else { btn };
+                                if btn.show(ui, &p).clicked() {
+                                    choice = Some(i);
+                                }
+                            }
+                        });
+                    });
+            });
         if modal.should_close() && choice.is_none() {
             choice = Some(usize::MAX);
         }
@@ -1622,12 +2232,25 @@ impl HeMiPadApp {
                 if c == 0 {
                     match n.trim().parse::<usize>() {
                         Ok(l) if l >= 1 && l <= self.lines => {
-                            let b = if l == 1 { 0 } else { self.text.match_indices('\n').nth(l - 2).map_or(0, |(i, _)| i + 1) };
+                            let b = if l == 1 {
+                                0
+                            } else {
+                                self.text
+                                    .match_indices('\n')
+                                    .nth(l - 2)
+                                    .map_or(0, |(i, _)| i + 1)
+                            };
                             let ch = self.text[..b].chars().count();
                             self.select(ctx, ch..ch);
                         }
                         _ => {
-                            self.toast(tr("The line number is out of range.", "Takový řádek v souboru není."), Tone::Caution);
+                            self.toast(
+                                tr(
+                                    "The line number is out of range.",
+                                    "Takový řádek v souboru není.",
+                                ),
+                                Tone::Caution,
+                            );
                         }
                     }
                 }
@@ -1638,7 +2261,9 @@ impl HeMiPadApp {
 
     /// Another program changed the file (checked when the window gets the focus back).
     fn check_disk(&mut self, ctx: &egui::Context) {
-        let Some(path) = self.path.clone() else { return };
+        let Some(path) = self.path.clone() else {
+            return;
+        };
         let now = doc::modified_time(&path);
         if now.is_none() || now == self.mtime || self.dialog.is_some() {
             return;
@@ -1650,18 +2275,44 @@ impl HeMiPadApp {
             self.load(ctx, &path, Some(self.enc));
             let n = keep.min(self.text.chars().count());
             self.select(ctx, n..n);
-            self.toast(tr("Another program changed the file – it was reloaded.", "Jiný program soubor změnil – byl znovu načten."), Tone::Success);
+            self.toast(
+                tr(
+                    "Another program changed the file – it was reloaded.",
+                    "Jiný program soubor změnil – byl znovu načten.",
+                ),
+                Tone::Success,
+            );
         }
     }
 
     fn act(&mut self, ctx: &egui::Context, acts: Vec<Act>) {
-        let key = |key: Key, modifiers: Modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+        let key = |key: Key, modifiers: Modifiers| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
         for a in acts {
             // commands for the text give the keyboard back to it
             if matches!(
                 a,
-                Act::Undo | Act::Redo | Act::Cut | Act::Copy | Act::Delete | Act::TimeDate | Act::WordWrap | Act::Zoom(_)
-                    | Act::Encoding(_) | Act::Eol(_) | Act::LineNumbers | Act::Syntax | Act::Spelling | Act::StatusBar | Act::UiLang(_) | Act::Theme(_)
+                Act::Undo
+                    | Act::Redo
+                    | Act::Cut
+                    | Act::Copy
+                    | Act::Delete
+                    | Act::TimeDate
+                    | Act::WordWrap
+                    | Act::Zoom(_)
+                    | Act::Encoding(_)
+                    | Act::Eol(_)
+                    | Act::LineNumbers
+                    | Act::Syntax
+                    | Act::Spelling
+                    | Act::StatusBar
+                    | Act::UiLang(_)
+                    | Act::Theme(_)
             ) && self.find.as_ref().is_none_or(|f| !f.focus)
             {
                 self.refocus = true;
@@ -1673,7 +2324,9 @@ impl HeMiPadApp {
                 Act::Open => self.guard(ctx, Pending::Open),
                 Act::Save => self.save(ctx, false, None),
                 Act::SaveAs => self.save(ctx, true, None),
-                Act::PageSetup | Act::Print if !crate::print::has_printer() => self.dialog = Some(Dialog::NoPrinter),
+                Act::PageSetup | Act::Print if !crate::print::has_printer() => {
+                    self.dialog = Some(Dialog::NoPrinter)
+                }
                 Act::PageSetup => {
                     let mut m = self.s.margins;
                     if crate::print::page_setup(self.hwnd, &mut m) {
@@ -1683,7 +2336,14 @@ impl HeMiPadApp {
                 Act::Print => {
                     let sel = self.selected_text().to_string();
                     let sel = (!sel.is_empty()).then_some(sel.as_str());
-                    match crate::print::print(self.hwnd, &self.name(), &self.text, sel, &self.s.font, self.s.margins) {
+                    match crate::print::print(
+                        self.hwnd,
+                        &self.name(),
+                        &self.text,
+                        sel,
+                        &self.s.font,
+                        self.s.margins,
+                    ) {
                         Ok(_) => {}
                         Err(e) => self.fail(e, None),
                     }
@@ -1716,7 +2376,12 @@ impl HeMiPadApp {
                             f.focus = true;
                         }
                         None => {
-                            self.find = Some(Find { query: pre.unwrap_or_default(), replace: String::new(), show_replace: replace, focus: true })
+                            self.find = Some(Find {
+                                query: pre.unwrap_or_default(),
+                                replace: String::new(),
+                                show_replace: replace,
+                                focus: true,
+                            })
                         }
                     }
                 }
@@ -1748,7 +2413,10 @@ impl HeMiPadApp {
                     self.spell_due = Some(Instant::now());
                     if self.s.spelling && !self.lang.is_prose() {
                         self.toast(
-                            tr("Spelling is checked in plain text and Markdown only.", "Pravopis se kontroluje jen v prostém textu a Markdownu."),
+                            tr(
+                                "Spelling is checked in plain text and Markdown only.",
+                                "Pravopis se kontroluje jen v prostém textu a Markdownu.",
+                            ),
                             Tone::Caution,
                         );
                     }
@@ -1761,20 +2429,48 @@ impl HeMiPadApp {
                 Act::ShellMenu => match crate::shell_menu::set(!self.shell_menu) {
                     Ok(()) => {
                         self.shell_menu = !self.shell_menu;
-                        log::write(if self.shell_menu { "File Explorer item on" } else { "File Explorer item off" });
+                        log::write(if self.shell_menu {
+                            "File Explorer item on"
+                        } else {
+                            "File Explorer item off"
+                        });
                         // Windows 11 shows it only under "Show more options" (its new menu has no place for it without a
-                        // signed package; the classic menu of Windows 10 is ignored by current builds)
-                        let text = match (self.shell_menu, self.win11) {
+                        // signed package) – unless the full menu of Windows 10 is on, offered below the switch
+                        let text = match (self.shell_menu, self.win11 && !self.classic_on) {
                             (true, true) => tr(
-                                "“Open in HeMiPad” is in the menu of files, under “Show more options”.",
-                                "„Otevřít v HeMiPadu“ je v nabídce souborů pod „Zobrazit další možnosti“.",
+                                "“Open in HeMiPad” is in the menu of files, under “Show more options”. To see it at once, turn on “Full menu” below.",
+                                "„Otevřít v HeMiPadu“ je v nabídce souborů pod „Zobrazit další možnosti“. Aby bylo vidět hned, zapni níže „Celá nabídka“.",
                             ),
-                            (true, false) => tr("“Open in HeMiPad” is in the menu of files.", "„Otevřít v HeMiPadu“ je v nabídce souborů."),
-                            _ => tr("The item was removed from the File Explorer menu.", "Položka byla z nabídky Průzkumníka souborů odebrána."),
+                            (true, false) => tr(
+                                "“Open in HeMiPad” is in the menu of files.",
+                                "„Otevřít v HeMiPadu“ je v nabídce souborů.",
+                            ),
+                            _ => tr(
+                                "The item was removed from the File Explorer menu.",
+                                "Položka byla z nabídky Průzkumníka souborů odebrána.",
+                            ),
                         };
                         self.toast(text, Tone::Success);
                     }
                     Err(e) => self.fail(e, None),
+                },
+                Act::ToggleClassic => match crate::shell_menu::set_classic(!self.classic_on) {
+                    Ok(()) => {
+                        self.classic_on = crate::shell_menu::classic_is_on();
+                        log::write(if self.classic_on {
+                            "Full context menu turned on"
+                        } else {
+                            "Full context menu turned off"
+                        });
+                        self.toast(
+                            tr(
+                                "It applies after the next sign-in.",
+                                "Projeví se po dalším přihlášení.",
+                            ),
+                            Tone::Success,
+                        );
+                    }
+                    Err(e) => self.toast(e, Tone::Critical),
                 },
                 Act::Logging => {
                     self.s.logging = !self.s.logging;
@@ -1783,16 +2479,30 @@ impl HeMiPadApp {
                 Act::OpenLog => match log::file() {
                     Some(f) if f.is_file() => self.new_window(Some(&f)),
                     _ => self.toast(
-                        tr("There is no log yet – turn on Logging first.", "Log zatím není – nejdřív zapni Logování."),
+                        tr(
+                            "There is no log yet – turn on Logging first.",
+                            "Log zatím není – nejdřív zapni Logování.",
+                        ),
                         Tone::Caution,
                     ),
                 },
                 Act::OpenSettingsFolder => {
                     let r = crate::settings::dir()
                         .ok_or_else(|| std::io::Error::other("APPDATA is not set"))
-                        .and_then(|d| std::fs::create_dir_all(&d).and_then(|()| sys::open_folder(&d)));
+                        .and_then(|d| {
+                            std::fs::create_dir_all(&d).and_then(|()| sys::open_folder(&d))
+                        });
                     if let Err(e) = r {
-                        self.fail(format!("{}: {e}", tr("The settings folder cannot be opened", "Složku nastavení nejde otevřít")), None);
+                        self.fail(
+                            format!(
+                                "{}: {e}",
+                                tr(
+                                    "The settings folder cannot be opened",
+                                    "Složku nastavení nejde otevřít"
+                                )
+                            ),
+                            None,
+                        );
                     }
                 }
                 Act::Theme(m) => {
@@ -1821,14 +2531,29 @@ impl HeMiPadApp {
                 Act::OpenUrl(url) => sys::open_url(url),
                 Act::Launcher => {
                     if let Err(e) = crate::launcher::open() {
-                        self.fail(format!("{}: {e}", tr("HeMi Launcher cannot be started", "HeMi Launcher nejde spustit")), None);
+                        self.fail(
+                            format!(
+                                "{}: {e}",
+                                tr(
+                                    "HeMi Launcher cannot be started",
+                                    "HeMi Launcher nejde spustit"
+                                )
+                            ),
+                            None,
+                        );
                     }
                 }
                 Act::Licences => {
                     let file = std::env::temp_dir().join("HeMiPad-ThirdPartyNotices.txt");
                     match std::fs::write(&file, include_str!("../assets/ThirdPartyNotices.txt")) {
                         Ok(()) => self.new_window(Some(&file)),
-                        Err(e) => self.fail(format!("{}: {e}", tr("The licenses cannot be opened", "Licence nejde otevřít")), None),
+                        Err(e) => self.fail(
+                            format!(
+                                "{}: {e}",
+                                tr("The licenses cannot be opened", "Licence nejde otevřít")
+                            ),
+                            None,
+                        ),
                     }
                 }
                 Act::SpellReplace(r, w) => {
@@ -1859,7 +2584,11 @@ impl HeMiPadApp {
     }
 
     fn update_title(&mut self, ctx: &egui::Context) {
-        let t = format!("{}{} - HeMiPad", if self.modified { "*" } else { "" }, self.name());
+        let t = format!(
+            "{}{} - HeMiPad",
+            if self.modified { "*" } else { "" },
+            self.name()
+        );
         if t != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(t.clone()));
             self.title = t;
@@ -1901,7 +2630,12 @@ impl eframe::App for HeMiPadApp {
 
         // files dropped from File Explorer: the first here, each other one in a new window (as Notepad)
         let dropped: Vec<PathBuf> = ctx.input(|i| {
-            i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty() && p.is_file()).collect()
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty() && p.is_file())
+                .collect()
         });
         if let Some((first, rest)) = dropped.split_first() {
             for f in rest {
@@ -1914,7 +2648,11 @@ impl eframe::App for HeMiPadApp {
             self.check_disk(&ctx);
         }
         self.focused = focused;
-        if self.toast.as_ref().is_some_and(|t| Instant::now() > t.until) {
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|t| Instant::now() > t.until)
+        {
             self.toast = None;
         }
         if let Some(t) = &self.toast {
@@ -1948,33 +2686,51 @@ impl eframe::App for HeMiPadApp {
 
         let p = self.p;
         let bg = self.backdrop();
-        let bar = egui::Frame::new().fill(bg).inner_margin(Margin { left: 6, right: 6, top: 2, bottom: 2 });
+        let bar = egui::Frame::new().fill(bg).inner_margin(Margin {
+            left: 6,
+            right: 6,
+            top: 2,
+            bottom: 2,
+        });
         // the settings in the whole window (the gear); Esc and the arrow go back to the text
         if self.about {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
                 acts.push(Act::About(false));
             }
             egui::Panel::top("settings-header")
-                .frame(egui::Frame::new().fill(bg).inner_margin(Margin { left: 28, right: 28, top: 14, bottom: 14 }))
+                .frame(egui::Frame::new().fill(bg).inner_margin(Margin {
+                    left: 28,
+                    right: 28,
+                    top: 14,
+                    bottom: 14,
+                }))
                 .show_separator_line(false)
                 .show(ui, |ui| self.settings_header(ui, &mut acts));
-            if let Some(t) = &self.toast {
-                let (text, tone) = (t.text.clone(), t.tone);
-                egui::Panel::bottom("settings-toast")
-                    .frame(egui::Frame::new().fill(bg).inner_margin(Margin { left: 28, right: 28, top: 6, bottom: 14 }))
-                    .show_separator_line(false)
-                    .show(ui, |ui| {
-                        if info_bar(ui, &p, tone, &text, Some(())) {
-                            acts.push(Act::DismissToast);
-                        }
-                    });
+            if let Some(t) = &self.toast
+                && toast(&ctx, &p, t.tone, &t.text, 20.0)
+            {
+                acts.push(Act::DismissToast);
             }
             egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(bg).inner_margin(Margin { left: 28, right: 20, top: 0, bottom: 4 }))
+                .frame(egui::Frame::new().fill(bg).inner_margin(Margin {
+                    left: 28,
+                    right: 20,
+                    top: 0,
+                    bottom: 4,
+                }))
                 .show(ui, |ui| {
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                        egui::Frame::new().inner_margin(Margin { left: 0, right: 8, top: 0, bottom: 12 }).show(ui, |ui| self.settings_page(ui, &mut acts));
-                    });
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            egui::Frame::new()
+                                .inner_margin(Margin {
+                                    left: 0,
+                                    right: 8,
+                                    top: 0,
+                                    bottom: 12,
+                                })
+                                .show(ui, |ui| self.settings_page(ui, &mut acts));
+                        });
                 });
             self.dialogs(&ctx);
             self.act(&ctx, acts);
@@ -1984,32 +2740,51 @@ impl eframe::App for HeMiPadApp {
             }
             return;
         }
-        egui::Panel::top("menu").frame(bar).show_separator_line(false).show(ui, |ui| self.menu_bar(ui, &mut acts));
+        egui::Panel::top("menu")
+            .frame(bar)
+            .show_separator_line(false)
+            .show(ui, |ui| self.menu_bar(ui, &mut acts));
         if self.find.is_some() {
             egui::Panel::top("find")
-                .frame(egui::Frame::new().fill(bg).inner_margin(Margin { left: 8, right: 8, top: 2, bottom: 6 }))
+                .frame(egui::Frame::new().fill(bg).inner_margin(Margin {
+                    left: 8,
+                    right: 8,
+                    top: 2,
+                    bottom: 6,
+                }))
                 .show_separator_line(false)
                 .show(ui, |ui| self.find_bar(ui, &mut acts));
         }
         if self.s.status_bar {
             egui::Panel::bottom("status")
-                .frame(egui::Frame::new().fill(bg).inner_margin(Margin { left: 12, right: 6, top: 1, bottom: 1 }))
+                .frame(egui::Frame::new().fill(bg).inner_margin(Margin {
+                    left: 12,
+                    right: 6,
+                    top: 1,
+                    bottom: 1,
+                }))
                 .show_separator_line(false)
                 .show(ui, |ui| self.status_bar(ui, &mut acts));
         }
-        if let Some(t) = &self.toast {
-            let (text, tone) = (t.text.clone(), t.tone);
-            egui::Panel::bottom("toast")
-                .frame(egui::Frame::new().fill(bg).inner_margin(Margin { left: 10, right: 10, top: 6, bottom: 2 }))
-                .show_separator_line(false)
-                .show(ui, |ui| {
-                    if info_bar(ui, &p, tone, &text, Some(())) {
-                        acts.push(Act::DismissToast);
-                    }
-                });
+        // above the status bar
+        if let Some(t) = &self.toast
+            && toast(
+                &ctx,
+                &p,
+                t.tone,
+                &t.text,
+                if self.s.status_bar { 44.0 } else { 20.0 },
+            )
+        {
+            acts.push(Act::DismissToast);
         }
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(bg).inner_margin(Margin { left: 10, right: 10, top: 2, bottom: 2 }))
+            .frame(egui::Frame::new().fill(bg).inner_margin(Margin {
+                left: 10,
+                right: 10,
+                top: 2,
+                bottom: 2,
+            }))
             .show(ui, |ui| self.editor(ui, &mut acts));
         self.dialogs(&ctx);
         self.act(&ctx, acts);
@@ -2058,7 +2833,12 @@ fn indent_unit(text: &str, lang: Lang) -> String {
 
 /// The same file, whatever the case of the letters or a relative path (as Windows compares paths).
 fn same_file(a: &Path, b: &Path) -> bool {
-    let full = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().to_lowercase();
+    let full = |p: &Path| {
+        std::path::absolute(p)
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .to_lowercase()
+    };
     full(a) == full(b)
 }
 
@@ -2076,7 +2856,11 @@ fn group_digits(n: usize) -> String {
 
 fn sep(ui: &mut egui::Ui, p: &Palette) {
     let (r, _) = ui.allocate_exact_size(vec2(9.0, 14.0), egui::Sense::hover());
-    ui.painter().vline(r.center().x, r.y_range(), Stroke::new(1.0, p.text3.gamma_multiply(0.5)));
+    ui.painter().vline(
+        r.center().x,
+        r.y_range(),
+        Stroke::new(1.0, p.text3.gamma_multiply(0.5)),
+    );
 }
 
 /// A wavy red line under a misspelled word.
@@ -2100,7 +2884,14 @@ fn item(ui: &mut egui::Ui, text: &str, shortcut: &str, act: Act, acts: &mut Vec<
     item_if(ui, true, text, shortcut, act, acts);
 }
 
-fn item_if(ui: &mut egui::Ui, enabled: bool, text: &str, shortcut: &str, act: Act, acts: &mut Vec<Act>) {
+fn item_if(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    text: &str,
+    shortcut: &str,
+    act: Act,
+    acts: &mut Vec<Act>,
+) {
     let b = egui::Button::new((blank(), text)).shortcut_text(RichText::new(shortcut).size(12.0));
     if ui.add_enabled(enabled, b).clicked() {
         acts.push(act);
@@ -2109,13 +2900,18 @@ fn item_if(ui: &mut egui::Ui, enabled: bool, text: &str, shortcut: &str, act: Ac
 
 /// An invisible check mark: keeps the texts of all menu items in one column.
 fn blank() -> RichText {
-    RichText::new(CHECK.to_string()).font(theme::icon(12.0)).color(Color32::TRANSPARENT)
+    RichText::new(CHECK.to_string())
+        .font(theme::icon(12.0))
+        .color(Color32::TRANSPARENT)
 }
 
 /// A menu item with a check mark when `on`.
 fn check_item(ui: &mut egui::Ui, p: &Palette, on: bool, text: &str, shortcut: &str) -> bool {
-    let mark = RichText::new(CHECK.to_string()).font(theme::icon(12.0)).color(if on { p.text } else { Color32::TRANSPARENT });
-    ui.add(egui::Button::new((mark, text)).shortcut_text(RichText::new(shortcut).size(12.0))).clicked()
+    let mark = RichText::new(CHECK.to_string())
+        .font(theme::icon(12.0))
+        .color(if on { p.text } else { Color32::TRANSPARENT });
+    ui.add(egui::Button::new((mark, text)).shortcut_text(RichText::new(shortcut).size(12.0)))
+        .clicked()
 }
 
 /// The window as the owner of the file dialogs.
@@ -2133,6 +2929,8 @@ impl HasWindowHandle for Parent {
 impl HasDisplayHandle for Parent {
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
         // SAFETY: the Windows display handle carries no pointer and is always valid.
-        Ok(unsafe { DisplayHandle::borrow_raw(RawDisplayHandle::Windows(WindowsDisplayHandle::new())) })
+        Ok(unsafe {
+            DisplayHandle::borrow_raw(RawDisplayHandle::Windows(WindowsDisplayHandle::new()))
+        })
     }
 }

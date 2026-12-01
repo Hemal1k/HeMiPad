@@ -64,7 +64,6 @@ pub fn tr<'a>(en: &'a str, cs: &'a str) -> &'a str {
     if cz() { cs } else { en }
 }
 
-
 /// The form for a count, by the Czech rules: 1 → `one`, 2–4 → `few`, anything else → `many`
 /// ("1 znak", "3 znaky", "5 znaků"). For English give the plural as both `few` and `many`.
 pub fn plural<'a>(n: usize, one: &'a str, few: &'a str, many: &'a str) -> &'a str {

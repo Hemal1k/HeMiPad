@@ -67,7 +67,11 @@ impl Spell {
             // SAFETY: pairs with CoInitializeEx in Checkers::new on this thread; no COM object of it is left.
             unsafe { windows::Win32::System::Com::CoUninitialize() };
         });
-        ok_rx.recv().ok().flatten().map(|langs| Spell { tx, rx, langs })
+        ok_rx
+            .recv()
+            .ok()
+            .flatten()
+            .map(|langs| Spell { tx, rx, langs })
     }
 
     pub fn check(&self, rev: u64, text: String) {
@@ -94,7 +98,8 @@ impl Checkers {
         // NUL-terminated and live for each call.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let factory: ISpellCheckerFactory = CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+            let factory: ISpellCheckerFactory =
+                CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER).ok()?;
             let mut list = Vec::new();
             let mut names = Vec::new();
             for lang in ["cs-CZ", "en-US", "en-GB"] {
@@ -102,7 +107,10 @@ impl Checkers {
                     break;
                 }
                 let w = wide(lang);
-                if factory.IsSupported(PCWSTR(w.as_ptr())).map(|b| b.as_bool()).unwrap_or(false)
+                if factory
+                    .IsSupported(PCWSTR(w.as_ptr()))
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false)
                     && let Ok(c) = factory.CreateSpellChecker(PCWSTR(w.as_ptr()))
                 {
                     list.push(c);
@@ -125,7 +133,11 @@ impl Checkers {
             Job::Add(word) => {
                 let w = wide(&word);
                 // SAFETY: `w` is NUL-terminated and lives for the calls; the checkers are COM objects of this thread.
-                let added = self.0.iter().filter(|c| unsafe { c.Add(PCWSTR(w.as_ptr())) }.is_ok()).count();
+                let added = self
+                    .0
+                    .iter()
+                    .filter(|c| unsafe { c.Add(PCWSTR(w.as_ptr())) }.is_ok())
+                    .count();
                 if added == 0 {
                     let _ = tx.send(Reply::NotAdded(word));
                 }
@@ -145,14 +157,18 @@ impl Checkers {
         let mut out = Vec::new();
         // SAFETY: `text` ends with a NUL (callers add it) and lives for the call; `e` is a local out value.
         unsafe {
-            let Ok(list) = c.Check(PCWSTR(text.as_ptr())) else { return out };
+            let Ok(list) = c.Check(PCWSTR(text.as_ptr())) else {
+                return out;
+            };
             loop {
                 let mut e: Option<windows::Win32::Globalization::ISpellingError> = None;
                 if list.Next(&mut e).is_err() {
                     break;
                 }
                 let Some(e) = e else { break };
-                let (Ok(s), Ok(l)) = (e.StartIndex(), e.Length()) else { break };
+                let (Ok(s), Ok(l)) = (e.StartIndex(), e.Length()) else {
+                    break;
+                };
                 out.push(s as usize..(s + l) as usize);
             }
         }
@@ -174,7 +190,9 @@ impl Checkers {
         let first = &self.0[0];
         let mut wrong: Vec<Range<usize>> = Self::errors(first, &w)
             .into_iter()
-            .filter(|r| r.end < w.len() && self.0[1..].iter().all(|c| !Self::word_ok(c, &w[r.clone()])))
+            .filter(|r| {
+                r.end < w.len() && self.0[1..].iter().all(|c| !Self::word_ok(c, &w[r.clone()]))
+            })
             .collect();
         wrong.sort_by_key(|r| r.start);
         // UTF-16 positions → character positions (one pass, the ranges are sorted)
@@ -210,7 +228,9 @@ impl Checkers {
             // SAFETY: `w` is NUL-terminated and lives for the call; each string Next hands out is ours and is
             // freed with CoTaskMemFree after it was copied.
             unsafe {
-                let Ok(list) = c.Suggest(PCWSTR(w.as_ptr())) else { continue };
+                let Ok(list) = c.Suggest(PCWSTR(w.as_ptr())) else {
+                    continue;
+                };
                 loop {
                     let mut item = [PWSTR::null()];
                     let mut got = 0u32;
@@ -239,7 +259,12 @@ mod tests {
         // SAFETY: COM is initialized on this thread before use; `item` and `got` live for each call.
         unsafe {
             let _ = super::CoInitializeEx(None, super::COINIT_MULTITHREADED);
-            let f: super::ISpellCheckerFactory = super::CoCreateInstance(&super::SpellCheckerFactory, None, super::CLSCTX_INPROC_SERVER).unwrap();
+            let f: super::ISpellCheckerFactory = super::CoCreateInstance(
+                &super::SpellCheckerFactory,
+                None,
+                super::CLSCTX_INPROC_SERVER,
+            )
+            .unwrap();
             let list: IEnumString = f.SupportedLanguages().unwrap();
             loop {
                 let mut item = [super::PWSTR::null()];

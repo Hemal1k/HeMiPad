@@ -2,7 +2,9 @@
 //! they never change the text, and a broken file just gets fewer colors.
 
 use crate::i18n::tr;
-use eframe::egui::{Color32, FontId, TextFormat, text::ByteIndex, text::LayoutJob, text::LayoutSection};
+use eframe::egui::{
+    Color32, FontId, TextFormat, text::ByteIndex, text::LayoutJob, text::LayoutSection,
+};
 use std::ops::Range;
 use std::path::Path;
 
@@ -29,16 +31,24 @@ impl Lang {
     }
 
     pub fn from_path(path: &Path) -> Lang {
-        let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
         match ext.as_str() {
-            "json" | "jsonc" | "json5" | "geojson" | "har" | "webmanifest" | "ipynb" | "jsonl" | "ndjson" => Lang::Json,
+            "json" | "jsonc" | "json5" | "geojson" | "har" | "webmanifest" | "ipynb" | "jsonl"
+            | "ndjson" => Lang::Json,
             "yaml" | "yml" => Lang::Yaml,
-            "xml" | "xaml" | "axaml" | "csproj" | "vbproj" | "fsproj" | "vcxproj" | "props" | "targets" | "config" | "svg"
-            | "html" | "htm" | "xhtml" | "plist" | "resx" | "manifest" | "nuspec" | "slnx" | "xsd" | "xsl" | "xslt"
-            | "wsf" | "rss" | "atom" | "kml" | "gpx" | "appxmanifest" => Lang::Xml,
-            "ini" | "cfg" | "conf" | "inf" | "reg" | "toml" | "properties" | "editorconfig" | "gitconfig" | "desktop"
-            | "url" | "lnk.ini" => Lang::Ini,
+            "xml" | "xaml" | "axaml" | "csproj" | "vbproj" | "fsproj" | "vcxproj" | "props"
+            | "targets" | "config" | "svg" | "html" | "htm" | "xhtml" | "plist" | "resx"
+            | "manifest" | "nuspec" | "slnx" | "xsd" | "xsl" | "xslt" | "wsf" | "rss" | "atom"
+            | "kml" | "gpx" | "appxmanifest" => Lang::Xml,
+            "ini" | "cfg" | "conf" | "inf" | "reg" | "toml" | "properties" | "editorconfig"
+            | "gitconfig" | "desktop" | "url" | "lnk.ini" => Lang::Ini,
             "md" | "markdown" | "mdown" | "mkd" => Lang::Markdown,
             _ => match name.as_str() {
                 ".editorconfig" | ".gitconfig" | ".npmrc" | "desktop.ini" => Lang::Ini,
@@ -138,12 +148,23 @@ impl Colors {
 
 /// The text laid out with colors. `wrap` = the width to wrap at (infinite = no wrapping).
 pub fn layout_job(text: &str, lang: Lang, font: FontId, colors: &Colors, wrap: f32) -> LayoutJob {
-    let spans = if lang == Lang::Plain || text.len() > 8_000_000 { Vec::new() } else { spans(lang, text) };
-    let mut job = LayoutJob { text: text.to_string(), ..Default::default() };
+    let spans = if lang == Lang::Plain || text.len() > 8_000_000 {
+        Vec::new()
+    } else {
+        spans(lang, text)
+    };
+    let mut job = LayoutJob {
+        text: text.to_string(),
+        ..Default::default()
+    };
     job.wrap.max_width = wrap;
     job.keep_trailing_whitespace = true;
     job.break_on_newline = true;
-    let format = |k: Kind| TextFormat { font_id: font.clone(), color: colors.of(k), ..Default::default() };
+    let format = |k: Kind| TextFormat {
+        font_id: font.clone(),
+        color: colors.of(k),
+        ..Default::default()
+    };
     let mut push = |range: Range<usize>, k: Kind| {
         if range.is_empty() {
             return;
@@ -156,7 +177,11 @@ pub fn layout_job(text: &str, lang: Lang, font: FontId, colors: &Colors, wrap: f
             last.byte_range.end = ByteIndex(range.end);
             return;
         }
-        job.sections.push(LayoutSection { leading_space: 0.0, byte_range: ByteIndex(range.start)..ByteIndex(range.end), format: format(k) });
+        job.sections.push(LayoutSection {
+            leading_space: 0.0,
+            byte_range: ByteIndex(range.start)..ByteIndex(range.end),
+            format: format(k),
+        });
     };
     let mut at = 0;
     for (r, k) in spans {
@@ -169,7 +194,11 @@ pub fn layout_job(text: &str, lang: Lang, font: FontId, colors: &Colors, wrap: f
     }
     push(at..text.len(), Kind::Text);
     if job.sections.is_empty() {
-        job.sections.push(LayoutSection { leading_space: 0.0, byte_range: ByteIndex(0)..ByteIndex(0), format: format(Kind::Text) });
+        job.sections.push(LayoutSection {
+            leading_space: 0.0,
+            byte_range: ByteIndex(0)..ByteIndex(0),
+            format: format(Kind::Text),
+        });
     }
     job
 }
@@ -220,7 +249,8 @@ fn string_end(b: &[u8], i: usize) -> usize {
 
 fn number_end(b: &[u8], i: usize) -> usize {
     let mut j = i;
-    while j < b.len() && (b[j].is_ascii_alphanumeric() || matches!(b[j], b'.' | b'-' | b'+' | b'_')) {
+    while j < b.len() && (b[j].is_ascii_alphanumeric() || matches!(b[j], b'.' | b'-' | b'+' | b'_'))
+    {
         j += 1;
     }
     j
@@ -237,11 +267,21 @@ fn json(b: &[u8], out: &mut Vec<(Range<usize>, Kind)>) {
                 while k < b.len() && matches!(b[k], b' ' | b'\t' | b'\r' | b'\n') {
                     k += 1;
                 }
-                out.push((i..end, if b.get(k) == Some(&b':') { Kind::Key } else { Kind::Str }));
+                out.push((
+                    i..end,
+                    if b.get(k) == Some(&b':') {
+                        Kind::Key
+                    } else {
+                        Kind::Str
+                    },
+                ));
                 i = end;
             }
             b'/' if b.get(i + 1) == Some(&b'/') => {
-                let end = b[i..].iter().position(|&x| x == b'\n').map_or(b.len(), |p| i + p);
+                let end = b[i..]
+                    .iter()
+                    .position(|&x| x == b'\n')
+                    .map_or(b.len(), |p| i + p);
                 out.push((i..end, Kind::Comment));
                 i = end;
             }
@@ -278,7 +318,10 @@ fn find(b: &[u8], from: usize, what: &[u8]) -> Option<usize> {
     if from >= b.len() {
         return None;
     }
-    b[from..].windows(what.len()).position(|w| w == what).map(|p| from + p)
+    b[from..]
+        .windows(what.len())
+        .position(|w| w == what)
+        .map(|p| from + p)
 }
 
 fn xml(b: &[u8], out: &mut Vec<(Range<usize>, Kind)>) {
@@ -351,11 +394,21 @@ fn xml(b: &[u8], out: &mut Vec<(Range<usize>, Kind)>) {
 /// Attribute values may span lines.
 fn string_end_any_line(b: &[u8], i: usize) -> usize {
     let q = b[i];
-    b[i + 1..].iter().position(|&c| c == q).map_or(b.len(), |p| i + 1 + p + 1)
+    b[i + 1..]
+        .iter()
+        .position(|&c| c == q)
+        .map_or(b.len(), |p| i + 1 + p + 1)
 }
 
 /// A scalar of YAML / INI: quoted string, number, true/false/null…, or plain text.
-fn scalar(b: &[u8], off: usize, from: usize, to: usize, out: &mut Vec<(Range<usize>, Kind)>, yaml: bool) {
+fn scalar(
+    b: &[u8],
+    off: usize,
+    from: usize,
+    to: usize,
+    out: &mut Vec<(Range<usize>, Kind)>,
+    yaml: bool,
+) {
     let mut s = from;
     while s < to && b[s] == b' ' {
         s += 1;
@@ -370,12 +423,22 @@ fn scalar(b: &[u8], off: usize, from: usize, to: usize, out: &mut Vec<(Range<usi
     let v = &b[s..e];
     let kind = if matches!(v[0], b'"' | b'\'') {
         Kind::Str
-    } else if v[0].is_ascii_digit() || (matches!(v[0], b'-' | b'+' | b'.') && v.len() > 1 && v[1].is_ascii_digit()) {
-        if v.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'+' | b'_' | b':')) { Kind::Number } else { Kind::Text }
+    } else if v[0].is_ascii_digit()
+        || (matches!(v[0], b'-' | b'+' | b'.') && v.len() > 1 && v[1].is_ascii_digit())
+    {
+        if v.iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'+' | b'_' | b':'))
+        {
+            Kind::Number
+        } else {
+            Kind::Text
+        }
     } else {
         let lower = v.to_ascii_lowercase();
         let words: &[&[u8]] = if yaml {
-            &[b"true", b"false", b"null", b"~", b"yes", b"no", b"on", b"off"]
+            &[
+                b"true", b"false", b"null", b"~", b"yes", b"no", b"on", b"off",
+            ]
         } else {
             &[b"true", b"false", b"yes", b"no", b"on", b"off"]
         };
@@ -447,7 +510,9 @@ fn yaml_line(b: &[u8], off: usize, out: &mut Vec<(Range<usize>, Kind)>) {
             }
         } else if (c == b'"' || c == b'\'') && j == i {
             q = c;
-        } else if c == b':' && (j + 1 == end || b[j + 1] == b' ' || b[j + 1] == b'\t' || b[j + 1] == b'\r') {
+        } else if c == b':'
+            && (j + 1 == end || b[j + 1] == b' ' || b[j + 1] == b'\t' || b[j + 1] == b'\r')
+        {
             colon = Some(j);
             break;
         } else if matches!(c, b'{' | b'[') && j == i {
@@ -478,7 +543,11 @@ fn ini_line(b: &[u8], off: usize, out: &mut Vec<(Range<usize>, Kind)>) {
     match b[i] {
         b';' | b'#' => out.push((off + i..off + b.len(), Kind::Comment)),
         b'[' => {
-            let end = b.iter().rposition(|&c| c == b']').map_or(b.len(), |p| p + 1).max(i + 1);
+            let end = b
+                .iter()
+                .rposition(|&c| c == b']')
+                .map_or(b.len(), |p| p + 1)
+                .max(i + 1);
             out.push((off + i..off + end, Kind::Section));
             if let Some(c) = comment_start(b, end, b";#") {
                 out.push((off + c..off + b.len(), Kind::Comment));
@@ -537,12 +606,18 @@ fn markdown_line(b: &[u8], off: usize, fence: &mut bool, out: &mut Vec<(Range<us
     while i < b.len() {
         match b[i] {
             b'`' => {
-                let end = b[i + 1..].iter().position(|&c| c == b'`').map_or(b.len(), |p| i + 1 + p + 1);
+                let end = b[i + 1..]
+                    .iter()
+                    .position(|&c| c == b'`')
+                    .map_or(b.len(), |p| i + 1 + p + 1);
                 out.push((off + i..off + end, Kind::Str));
                 i = end;
             }
             b']' if b.get(i + 1) == Some(&b'(') => {
-                let end = b[i + 2..].iter().position(|&c| c == b')').map_or(b.len(), |p| i + 2 + p + 1);
+                let end = b[i + 2..]
+                    .iter()
+                    .position(|&c| c == b')')
+                    .map_or(b.len(), |p| i + 2 + p + 1);
                 out.push((off + i + 1..off + end, Kind::Attr));
                 i = end;
             }
@@ -559,18 +634,39 @@ mod tests {
     fn json_spans() {
         let s = r#"{"a": [1, true, "x"]}"#;
         let sp = spans(Lang::Json, s);
-        assert!(sp.iter().any(|(r, k)| &s[r.clone()] == "\"a\"" && *k == Kind::Key));
-        assert!(sp.iter().any(|(r, k)| &s[r.clone()] == "\"x\"" && *k == Kind::Str));
-        assert!(sp.iter().any(|(r, k)| &s[r.clone()] == "true" && *k == Kind::Keyword));
+        assert!(
+            sp.iter()
+                .any(|(r, k)| &s[r.clone()] == "\"a\"" && *k == Kind::Key)
+        );
+        assert!(
+            sp.iter()
+                .any(|(r, k)| &s[r.clone()] == "\"x\"" && *k == Kind::Str)
+        );
+        assert!(
+            sp.iter()
+                .any(|(r, k)| &s[r.clone()] == "true" && *k == Kind::Keyword)
+        );
     }
 
     #[test]
     fn yaml_spans() {
         let s = "name: Petr # comment\n- item: 5\nčeský: ano";
         let sp = spans(Lang::Yaml, s);
-        assert!(sp.iter().any(|(r, k)| &s[r.clone()] == "name" && *k == Kind::Key));
-        assert!(sp.iter().any(|(r, k)| &s[r.clone()] == "# comment" && *k == Kind::Comment));
-        assert!(sp.iter().any(|(r, k)| &s[r.clone()] == "5" && *k == Kind::Number));
-        assert!(sp.iter().any(|(r, k)| &s[r.clone()] == "český" && *k == Kind::Key));
+        assert!(
+            sp.iter()
+                .any(|(r, k)| &s[r.clone()] == "name" && *k == Kind::Key)
+        );
+        assert!(
+            sp.iter()
+                .any(|(r, k)| &s[r.clone()] == "# comment" && *k == Kind::Comment)
+        );
+        assert!(
+            sp.iter()
+                .any(|(r, k)| &s[r.clone()] == "5" && *k == Kind::Number)
+        );
+        assert!(
+            sp.iter()
+                .any(|(r, k)| &s[r.clone()] == "český" && *k == Kind::Key)
+        );
     }
 }

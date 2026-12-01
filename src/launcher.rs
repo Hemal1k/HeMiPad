@@ -12,7 +12,15 @@ pub fn exe() -> Option<PathBuf> {
     let mut size = (buf.len() * 2) as u32;
     // SAFETY: NUL-terminated names that live for the call; `size` is the size of `buf` in bytes.
     let r = unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size)
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut size,
+        )
     };
     if r != 0 {
         return None;
@@ -20,12 +28,17 @@ pub fn exe() -> Option<PathBuf> {
     let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
     let path = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
     // only HeMi Launcher itself is started from this value, never another program it might point to
-    let named_right = path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("HeMiLauncher.exe"));
+    let named_right = path
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("HeMiLauncher.exe"));
     (named_right && path.is_file()).then_some(path)
 }
 
 /// Opens the launcher (the running one comes to the front) and lets it look for updates.
 pub fn open() -> std::io::Result<()> {
     let exe = exe().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
-    std::process::Command::new(exe).arg("--check").spawn().map(drop)
+    std::process::Command::new(exe)
+        .arg("--check")
+        .spawn()
+        .map(drop)
 }

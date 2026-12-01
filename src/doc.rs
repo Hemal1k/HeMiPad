@@ -19,8 +19,14 @@ pub enum Encoding {
 }
 
 impl Encoding {
-    pub const ALL: [Encoding; 6] =
-        [Encoding::Utf8, Encoding::Utf8Bom, Encoding::Utf16Le, Encoding::Utf16Be, Encoding::Ansi, Encoding::Oem];
+    pub const ALL: [Encoding; 6] = [
+        Encoding::Utf8,
+        Encoding::Utf8Bom,
+        Encoding::Utf16Le,
+        Encoding::Utf16Be,
+        Encoding::Ansi,
+        Encoding::Oem,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -113,7 +119,9 @@ fn code_page(cp: u32, bytes: &[u8]) -> String {
         return String::new();
     }
     // never reached (MAX_OPEN is far below 2 GiB); a negative length would mean "up to a NUL" to the API
-    let Ok(len) = i32::try_from(bytes.len()) else { return String::from_utf8_lossy(bytes).into_owned() };
+    let Ok(len) = i32::try_from(bytes.len()) else {
+        return String::from_utf8_lossy(bytes).into_owned();
+    };
     // SAFETY: the input is `len` bytes long; the first call only measures, the second writes into a buffer
     // of exactly the measured size.
     unsafe {
@@ -132,19 +140,39 @@ fn to_code_page(cp: u32, s: &str) -> (Vec<u8>, bool) {
     }
     // a text of 2^31 UTF-16 units and more cannot go through the API in one call: it stays UTF-8 and counts
     // as lossy, so the user is asked before it is written
-    let Ok(len) = i32::try_from(w.len()) else { return (s.as_bytes().to_vec(), true) };
+    let Ok(len) = i32::try_from(w.len()) else {
+        return (s.as_bytes().to_vec(), true);
+    };
     // SAFETY: the input is `len` units long; the first call only measures, the second writes into a buffer
     // of exactly the measured size; `lossy` is a local out value.
     unsafe {
         let mut lossy = 0i32;
-        let n = WideCharToMultiByte(cp, WC_NO_BEST_FIT_CHARS, w.as_ptr(), len, null_mut(), 0, std::ptr::null(), &mut lossy);
+        let n = WideCharToMultiByte(
+            cp,
+            WC_NO_BEST_FIT_CHARS,
+            w.as_ptr(),
+            len,
+            null_mut(),
+            0,
+            std::ptr::null(),
+            &mut lossy,
+        );
         if n <= 0 {
             // the API refused (e.g. the code page of Windows is UTF-8, which takes no "lossy" flag): rather
             // the text as UTF-8, marked lossy so the user is asked, than an empty file
             return (s.as_bytes().to_vec(), true);
         }
         let mut out = vec![0u8; n.max(0) as usize];
-        WideCharToMultiByte(cp, WC_NO_BEST_FIT_CHARS, w.as_ptr(), len, out.as_mut_ptr(), n, std::ptr::null(), &mut lossy);
+        WideCharToMultiByte(
+            cp,
+            WC_NO_BEST_FIT_CHARS,
+            w.as_ptr(),
+            len,
+            out.as_mut_ptr(),
+            n,
+            std::ptr::null(),
+            &mut lossy,
+        );
         (out, lossy != 0)
     }
 }
@@ -152,7 +180,16 @@ fn to_code_page(cp: u32, s: &str) -> (Vec<u8>, bool) {
 /// The text of UTF-16 bytes; true when something could not be read (an odd last byte, a lone surrogate).
 fn utf16(bytes: &[u8], big_endian: bool) -> (String, bool) {
     let (pairs, rest) = bytes.as_chunks::<2>();
-    let w: Vec<u16> = pairs.iter().map(|&c| if big_endian { u16::from_be_bytes(c) } else { u16::from_le_bytes(c) }).collect();
+    let w: Vec<u16> = pairs
+        .iter()
+        .map(|&c| {
+            if big_endian {
+                u16::from_be_bytes(c)
+            } else {
+                u16::from_le_bytes(c)
+            }
+        })
+        .collect();
     match String::from_utf16(&w) {
         Ok(s) => (s, !rest.is_empty()),
         Err(_) => (String::from_utf16_lossy(&w), true),
@@ -167,7 +204,12 @@ fn guess_utf16(bytes: &[u8]) -> Option<bool> {
     let sample = &bytes[..bytes.len().min(4096)];
     let pairs = sample.len() / 2;
     let even_zero = sample.iter().step_by(2).filter(|&&b| b == 0).count();
-    let odd_zero = sample.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
+    let odd_zero = sample
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .filter(|&&b| b == 0)
+        .count();
     if odd_zero * 10 >= pairs * 6 && even_zero * 10 <= pairs {
         Some(false)
     } else if even_zero * 10 >= pairs * 6 && odd_zero * 10 <= pairs {
@@ -190,7 +232,11 @@ pub fn decode(bytes: &[u8], forced: Option<Encoding>) -> (String, Encoding, bool
         } else if std::str::from_utf8(bytes).is_ok() {
             Encoding::Utf8
         } else if let Some(be) = guess_utf16(bytes) {
-            if be { Encoding::Utf16Be } else { Encoding::Utf16Le }
+            if be {
+                Encoding::Utf16Be
+            } else {
+                Encoding::Utf16Le
+            }
         } else {
             Encoding::Ansi
         }
@@ -203,7 +249,10 @@ pub fn decode(bytes: &[u8], forced: Option<Encoding>) -> (String, Encoding, bool
                 Err(_) => (String::from_utf8_lossy(b).into_owned(), true),
             }
         }
-        Encoding::Utf16Le => utf16(bytes.strip_prefix(&[0xFF, 0xFE][..]).unwrap_or(bytes), false),
+        Encoding::Utf16Le => utf16(
+            bytes.strip_prefix(&[0xFF, 0xFE][..]).unwrap_or(bytes),
+            false,
+        ),
         Encoding::Utf16Be => utf16(bytes.strip_prefix(&[0xFE, 0xFF][..]).unwrap_or(bytes), true),
         // every byte means some character in a code page
         Encoding::Ansi => (code_page(CP_ACP, bytes), false),
@@ -227,7 +276,12 @@ pub fn load(path: &Path, forced: Option<Encoding>) -> std::io::Result<Loaded> {
     let bytes = std::fs::read(path)?;
     let (raw, encoding, lossy) = decode(&bytes, forced);
     let eol = detect_eol(&raw);
-    Ok(Loaded { text: normalize(&raw), encoding, eol, lossy })
+    Ok(Loaded {
+        text: normalize(&raw),
+        encoding,
+        eol,
+        lossy,
+    })
 }
 
 /// True when some characters of the text cannot be written in the encoding (ANSI / OEM).
@@ -242,7 +296,11 @@ pub fn loses_characters(text: &str, enc: Encoding) -> bool {
 /// The bytes of the text in the encoding and with the line endings; true when characters were lost (ANSI / OEM).
 pub fn encode(text: &str, enc: Encoding, eol: Eol) -> (Vec<u8>, bool) {
     let text = normalize(text);
-    let text = if eol == Eol::Lf { text } else { text.replace('\n', eol.as_str()) };
+    let text = if eol == Eol::Lf {
+        text
+    } else {
+        text.replace('\n', eol.as_str())
+    };
     match enc {
         Encoding::Utf8 => (text.into_bytes(), false),
         Encoding::Utf8Bom => {
@@ -252,7 +310,11 @@ pub fn encode(text: &str, enc: Encoding, eol: Eol) -> (Vec<u8>, bool) {
         }
         Encoding::Utf16Le | Encoding::Utf16Be => {
             let be = enc == Encoding::Utf16Be;
-            let mut v = if be { vec![0xFE, 0xFF] } else { vec![0xFF, 0xFE] };
+            let mut v = if be {
+                vec![0xFE, 0xFF]
+            } else {
+                vec![0xFF, 0xFE]
+            };
             for u in text.encode_utf16() {
                 v.extend_from_slice(&if be { u.to_be_bytes() } else { u.to_le_bytes() });
             }
@@ -306,7 +368,9 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         }
     }
     // no temporary file in the folder (no right to create files there): write directly as before
-    let Some((tmp, mut f)) = tmp else { return std::fs::write(path, bytes) };
+    let Some((tmp, mut f)) = tmp else {
+        return std::fs::write(path, bytes);
+    };
 
     let written = f.write_all(bytes).and_then(|_| f.sync_all());
     drop(f);
@@ -328,7 +392,12 @@ fn replace_with(path: &Path, tmp: &Path, exists: bool) -> bool {
     use windows_sys::Win32::Storage::FileSystem::{
         MOVEFILE_WRITE_THROUGH, MoveFileExW, REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW,
     };
-    let w = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    let w = |p: &Path| {
+        p.as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<u16>>()
+    };
     let (target, source) = (w(path), w(tmp));
     // SAFETY: both paths are NUL-terminated and live for the call; the optional pointers are null.
     unsafe {
@@ -363,8 +432,22 @@ mod tests {
             for eol in Eol::ALL {
                 let text = "a\nb\n\nč";
                 let (bytes, _) = encode(text, enc, eol);
-                let (raw, got, lossy) = decode(&bytes, if matches!(enc, Encoding::Ansi | Encoding::Oem) { Some(enc) } else { None });
-                assert_eq!(normalize(&raw), if matches!(enc, Encoding::Oem | Encoding::Ansi) { normalize(&raw) } else { text.to_string() });
+                let (raw, got, lossy) = decode(
+                    &bytes,
+                    if matches!(enc, Encoding::Ansi | Encoding::Oem) {
+                        Some(enc)
+                    } else {
+                        None
+                    },
+                );
+                assert_eq!(
+                    normalize(&raw),
+                    if matches!(enc, Encoding::Oem | Encoding::Ansi) {
+                        normalize(&raw)
+                    } else {
+                        text.to_string()
+                    }
+                );
                 assert!(!lossy);
                 if !matches!(enc, Encoding::Ansi | Encoding::Oem) {
                     assert_eq!(got, enc);
@@ -405,7 +488,13 @@ mod tests {
     fn leftovers(dir: &Path) -> usize {
         std::fs::read_dir(dir)
             .unwrap()
-            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".hemipad-tmp"))
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".hemipad-tmp")
+            })
             .count()
     }
 
