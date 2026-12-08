@@ -31,7 +31,8 @@ DisableDirPage=yes
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 ; the first page asks: for me only (default, no administrator) or for all users (Program Files, asks for administrator)
-PrivilegesRequiredOverridesAllowed=dialog commandline
+PrivilegesRequiredOverridesAllowed=commandline
+UsePreviousPrivileges=no
 ArchitecturesAllowed=x64compatible or arm64
 ArchitecturesInstallIn64BitMode=x64compatible or arm64
 MinVersion=10.0
@@ -57,8 +58,6 @@ Name: "en"; MessagesFile: "compiler:Default.isl"
 Name: "cs"; MessagesFile: "compiler:Languages\Czech.isl"
 
 [CustomMessages]
-en.DeleteSettings=Delete the settings of HeMiPad too?%n%nKeep them to use them again when you install HeMiPad later.
-cs.DeleteSettings=Smazat i nastavení HeMiPadu?%n%nKdyž ho necháš, použije se znovu při další instalaci HeMiPadu.
 en.Notepad=Windows Notepad:
 cs.Notepad=Poznámkový blok Windows:
 en.ReplaceNotepad=Open HeMiPad instead of Notepad (everywhere Windows starts Notepad)
@@ -177,6 +176,10 @@ Root: HKLM64; Subkey: "SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File E
 Root: HKLM32; Subkey: "SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\notepad.exe"; ValueType: string; ValueName: "Debugger"; ValueData: """{app}\HeMiPad.exe"" --notepad"; Flags: uninsdeletevalue; Tasks: replacenotepad
 Root: HKCU; Subkey: "Software\HeMi"; Flags: uninsdeletekeyifempty dontcreatekey
 
+; one window for the whole setup and uninstall, as in all HeMi installers (OneWindow.iss)
+#define SettingsDir "{userappdata}\HeMi\HeMiPad"
+#include "OneWindow.iss"
+
 [Code]
 // Since 2026-11 the HeMi apps go into one folder HeMi, as their settings do (%AppData%\HeMi\<app>): {autopf}\HeMi\HeMiPad.
 // An installation in the old folder {autopf}\HeMiPad moves: the app running from there ends, the new version goes into the
@@ -263,8 +266,8 @@ begin
   if CurUninstallStep <> usPostUninstall then Exit;
   Dir := ExpandConstant('{userappdata}\HeMi\HeMiPad');
   if not DirExists(Dir) then Exit;
-  if UninstallSilent then Exit;
-  if MsgBox(CustomMessage('DeleteSettings'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+  // the check box on the first page of the uninstall window (a quiet uninstall keeps them)
+  if DeleteWanted then
   begin
     DelTree(Dir, True, True, True);
     RemoveDir(ExpandConstant('{userappdata}\HeMi'));
