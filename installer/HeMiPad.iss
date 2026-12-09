@@ -161,15 +161,17 @@ Root: HKA; Subkey: "Software\HeMi\HeMiPad\Capabilities\FileAssociations"; ValueT
 Root: HKA; Subkey: "Software\Classes\Applications\HeMiPad.exe\SupportedTypes"; ValueType: string; ValueName: ".ps1"; ValueData: ""
 Root: HKA; Subkey: "Software\Classes\.ps1\OpenWithProgids"; ValueType: string; ValueName: "HeMiPad.Text"; ValueData: ""; Flags: uninsdeletevalue
 Root: HKA; Subkey: "Software\HeMi\HeMiPad\Capabilities\FileAssociations"; ValueType: string; ValueName: ".ps1"; ValueData: "HeMiPad.Text"
-Root: HKA; Subkey: "Software\Classes\Applications\HeMiPad.exe\SupportedTypes"; ValueType: string; ValueName: ".bat"; ValueData: ""
-Root: HKA; Subkey: "Software\Classes\.bat\OpenWithProgids"; ValueType: string; ValueName: "HeMiPad.Text"; ValueData: ""; Flags: uninsdeletevalue
-Root: HKA; Subkey: "Software\HeMi\HeMiPad\Capabilities\FileAssociations"; ValueType: string; ValueName: ".bat"; ValueData: "HeMiPad.Text"
-Root: HKA; Subkey: "Software\Classes\Applications\HeMiPad.exe\SupportedTypes"; ValueType: string; ValueName: ".cmd"; ValueData: ""
-Root: HKA; Subkey: "Software\Classes\.cmd\OpenWithProgids"; ValueType: string; ValueName: "HeMiPad.Text"; ValueData: ""; Flags: uninsdeletevalue
-Root: HKA; Subkey: "Software\HeMi\HeMiPad\Capabilities\FileAssociations"; ValueType: string; ValueName: ".cmd"; ValueData: "HeMiPad.Text"
-Root: HKA; Subkey: "Software\Classes\Applications\HeMiPad.exe\SupportedTypes"; ValueType: string; ValueName: ".reg"; ValueData: ""
-Root: HKA; Subkey: "Software\Classes\.reg\OpenWithProgids"; ValueType: string; ValueName: "HeMiPad.Text"; ValueData: ""; Flags: uninsdeletevalue
-Root: HKA; Subkey: "Software\HeMi\HeMiPad\Capabilities\FileAssociations"; ValueType: string; ValueName: ".reg"; ValueData: "HeMiPad.Text"
+; .bat, .cmd and .reg are programs, not text: with HeMiPad among their apps Windows asked which app opens them and
+; they did not run any more (1.5.4); what older versions wrote goes
+Root: HKA; Subkey: "Software\Classes\.bat\OpenWithProgids"; ValueType: none; ValueName: "HeMiPad.Text"; Flags: deletevalue
+Root: HKA; Subkey: "Software\Classes\Applications\HeMiPad.exe\SupportedTypes"; ValueType: none; ValueName: ".bat"; Flags: deletevalue
+Root: HKA; Subkey: "Software\HeMi\HeMiPad\Capabilities\FileAssociations"; ValueType: none; ValueName: ".bat"; Flags: deletevalue
+Root: HKA; Subkey: "Software\Classes\.cmd\OpenWithProgids"; ValueType: none; ValueName: "HeMiPad.Text"; Flags: deletevalue
+Root: HKA; Subkey: "Software\Classes\Applications\HeMiPad.exe\SupportedTypes"; ValueType: none; ValueName: ".cmd"; Flags: deletevalue
+Root: HKA; Subkey: "Software\HeMi\HeMiPad\Capabilities\FileAssociations"; ValueType: none; ValueName: ".cmd"; Flags: deletevalue
+Root: HKA; Subkey: "Software\Classes\.reg\OpenWithProgids"; ValueType: none; ValueName: "HeMiPad.Text"; Flags: deletevalue
+Root: HKA; Subkey: "Software\Classes\Applications\HeMiPad.exe\SupportedTypes"; ValueType: none; ValueName: ".reg"; Flags: deletevalue
+Root: HKA; Subkey: "Software\HeMi\HeMiPad\Capabilities\FileAssociations"; ValueType: none; ValueName: ".reg"; Flags: deletevalue
 ; instead of Notepad: Windows starts "HeMiPad.exe --notepad <the command line of Notepad>" (also the 32-bit view, for 32-bit
 ; programs that start Notepad); removed when the option is unticked later (CurStepChanged) and with the app
 Root: HKLM64; Subkey: "SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\notepad.exe"; ValueType: string; ValueName: "Debugger"; ValueData: """{app}\HeMiPad.exe"" --notepad"; Flags: uninsdeletevalue; Tasks: replacenotepad; Check: IsWin64
