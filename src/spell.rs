@@ -33,6 +33,7 @@ pub struct Spell {
     tx: Sender<Job>,
     pub rx: Receiver<Reply>,
     /// The languages Windows has a spell checker for (cs-CZ, en-US…).
+    #[allow(dead_code)]
     pub langs: Vec<String>,
 }
 

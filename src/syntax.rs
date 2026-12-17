@@ -2,9 +2,8 @@
 //! they never change the text, and a broken file just gets fewer colors.
 
 use crate::i18n::tr;
-use eframe::egui::{
-    Color32, FontId, TextFormat, text::ByteIndex, text::LayoutJob, text::LayoutSection,
-};
+use crate::theme::Color32;
+use gpui_kit::HighlightStyle;
 use std::ops::Range;
 use std::path::Path;
 
@@ -80,7 +79,7 @@ pub enum Kind {
 }
 
 /// The colors of the kinds, after VS Code (Dark+ / Light+), which people know.
-#[derive(Clone, Copy, PartialEq, Hash)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Colors {
     text: Color32,
     key: Color32,
@@ -97,7 +96,7 @@ pub struct Colors {
 
 impl Colors {
     pub fn new(light: bool, text: Color32, punct: Color32) -> Colors {
-        let c = Color32::from_rgb;
+        let c = |r: u8, g: u8, b: u8| Color32(u32::from_be_bytes([r, g, b, 0xFF]));
         if light {
             Colors {
                 text,
@@ -144,68 +143,22 @@ impl Colors {
             Kind::Heading => self.heading,
         }
     }
-}
 
-/// The text laid out with colors. `wrap` = the width to wrap at (infinite = no wrapping).
-pub fn layout_job(text: &str, lang: Lang, font: FontId, colors: &Colors, wrap: f32) -> LayoutJob {
-    let spans = if lang == Lang::Plain || text.len() > 8_000_000 {
-        Vec::new()
-    } else {
-        spans(lang, text)
-    };
-    let mut job = LayoutJob {
-        text: text.to_string(),
-        ..Default::default()
-    };
-    job.wrap.max_width = wrap;
-    job.keep_trailing_whitespace = true;
-    job.break_on_newline = true;
-    let format = |k: Kind| TextFormat {
-        font_id: font.clone(),
-        color: colors.of(k),
-        ..Default::default()
-    };
-    let mut push = |range: Range<usize>, k: Kind| {
-        if range.is_empty() {
-            return;
+    /// The style of a kind for the editor (plain text keeps the color of the editor).
+    pub fn style(&self, k: Kind) -> HighlightStyle {
+        if k == Kind::Text {
+            return HighlightStyle::default();
         }
-        // neighbors in the same color become one section
-        if let Some(last) = job.sections.last_mut()
-            && last.byte_range.end == ByteIndex(range.start)
-            && last.format.color == colors.of(k)
-        {
-            last.byte_range.end = ByteIndex(range.end);
-            return;
+        HighlightStyle {
+            color: Some(self.of(k).into()),
+            ..Default::default()
         }
-        job.sections.push(LayoutSection {
-            leading_space: 0.0,
-            byte_range: ByteIndex(range.start)..ByteIndex(range.end),
-            format: format(k),
-        });
-    };
-    let mut at = 0;
-    for (r, k) in spans {
-        if r.start < at || r.end > text.len() {
-            continue;
-        }
-        push(at..r.start, Kind::Text);
-        push(r.clone(), k);
-        at = r.end;
     }
-    push(at..text.len(), Kind::Text);
-    if job.sections.is_empty() {
-        job.sections.push(LayoutSection {
-            leading_space: 0.0,
-            byte_range: ByteIndex(0)..ByteIndex(0),
-            format: format(Kind::Text),
-        });
-    }
-    job
 }
 
 /// Colored byte ranges, sorted and not overlapping. Ranges only start and end at ASCII bytes,
 /// so they are always on character boundaries.
-fn spans(lang: Lang, text: &str) -> Vec<(Range<usize>, Kind)> {
+pub fn spans(lang: Lang, text: &str) -> Vec<(Range<usize>, Kind)> {
     let mut out = Vec::new();
     match lang {
         Lang::Plain => {}

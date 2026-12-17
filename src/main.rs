@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod checker;
 mod doc;
 mod i18n;
 mod launcher;
@@ -13,14 +14,12 @@ mod spell;
 mod syntax;
 mod sys;
 mod theme;
-mod widgets;
+mod ui;
 
-use eframe::egui;
+use gpui_kit::*;
 use std::path::PathBuf;
 
-fn main() -> eframe::Result {
-    // the file to open: "HeMiPad.exe file" (also how File Explorer starts it with Open with); started instead of
-    // Windows Notepad (an option of the installer), the file is read from the command line as Notepad reads it
+fn main() {
     let file: Option<PathBuf> = match notepad_file(&command_line()) {
         Some(f) => f,
         None => std::env::args_os()
@@ -32,48 +31,71 @@ fn main() -> eframe::Result {
     s.language = i18n::start_shared(s.language);
     log::set_enabled(s.logging);
     log::catch_panics();
-    // the installer after an installation or a move to another folder: the File Explorer item points to this exe
     if file.as_deref().and_then(|f| f.to_str()) == Some("--repair") {
         shell_menu::repair();
-        return Ok(());
+        return;
     }
     shell_menu::repair_if_broken();
 
-    let icon = egui::IconData {
-        rgba: include_bytes!("../assets/HeMiPad-64.rgba").to_vec(),
-        width: 64,
-        height: 64,
-    };
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title("HeMiPad")
-        .with_app_id("HeMiPad")
-        .with_inner_size([s.width, s.height])
-        .with_min_inner_size([360.0, 240.0])
-        .with_maximized(s.maximized)
-        .with_icon(icon)
-        .with_drag_and_drop(true)
-        // transparent, so the Mica of Windows 11 shows around the text
-        .with_transparent(true);
-    // where the window was last time – only when that place is still on a monitor
-    let pos = s
-        .position
-        .filter(|&(x, y)| on_screen(x * s.scale, y * s.scale));
-    if let Some((x, y)) = pos {
-        viewport = viewport.with_position([x, y]);
-    }
-    let options = eframe::NativeOptions {
-        viewport,
-        centered: pos.is_none(),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "HeMiPad",
-        options,
-        Box::new(move |cc| Ok(Box::new(app::HeMiPadApp::new(cc, file, s)))),
-    )
+    // the icons the components draw; without them they stay blank
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            use gpui_kit::component::theme::{Theme, ThemeRegistry};
+            // the colors of the components (tooltips, text fields, scroll bars): HeMi Light / HeMi Dark
+            if ThemeRegistry::global_mut(cx)
+                .load_themes_from_str(include_str!("../assets/hemi-theme.json"))
+                .is_ok()
+            {
+                let themes = ThemeRegistry::global(cx).themes();
+                if let (Some(light), Some(dark)) =
+                    (themes.get("HeMi Light"), themes.get("HeMi Dark"))
+                {
+                    let (light, dark) = (light.clone(), dark.clone());
+                    Theme::update(cx, |t| {
+                        t.light_theme = light;
+                        t.dark_theme = dark;
+                    });
+                }
+            }
+            app::bind_keys(cx);
+            // the window where it was last time (when that place is still on a monitor), else in the middle
+            let size = size(px(s.width), px(s.height));
+            let pos = s
+                .position
+                .filter(|&(x, y)| on_screen(x * s.scale, y * s.scale));
+            let bounds = match pos {
+                Some((x, y)) => Bounds::new(point(px(x), px(y)), size),
+                None => Bounds::centered(None, size, cx),
+            };
+            let options = WindowOptions {
+                // Mica on Windows 11 22H2 and newer; older Windows: the plain color of the window (app.rs)
+                window_background: if theme::mica() {
+                    WindowBackgroundAppearance::MicaBackdrop
+                } else {
+                    WindowBackgroundAppearance::Opaque
+                },
+                window_bounds: Some(if s.maximized {
+                    WindowBounds::Maximized(bounds)
+                } else {
+                    WindowBounds::Windowed(bounds)
+                }),
+                window_min_size: Some(gpui_kit::size(px(360.0), px(240.0))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("HeMiPad".into()),
+                    ..Default::default()
+                }),
+                app_id: Some("HeMiPad".into()),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| app::HeMiPadApp::new(file, s, window, cx))
+            })
+            .detach();
+        });
 }
 
-/// The switch the installer puts before the command line of Notepad (Image File Execution Options of notepad.exe).
 const NOTEPAD: &str = "--notepad";
 
 /// The whole command line of this process, as Windows passed it.

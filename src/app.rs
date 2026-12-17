@@ -2,52 +2,124 @@
 //! It does everything the classic Notepad does, plus colors for JSON / YAML / XML / INI / Markdown
 //! (coloring only), line numbers and the spell checker of Windows.
 //!
-//! Light on the system: nothing is drawn while nobody does anything (the cursor does not blink,
-//! the theme is checked only when something happens), the coloring of the text is cached,
-//! and the spelling is checked on a thread of its own a while after typing stops.
+//! Light on the system: nothing is drawn while nobody does anything, the theme and the language are looked at
+//! a few times a second, and the spelling is checked on a thread of its own.
 
+use crate::checker::{self, Checker, Core};
 use crate::doc::{self, Encoding, Eol};
 use crate::i18n::{self, plural, tr};
 use crate::log;
 use crate::settings::Settings;
-use crate::spell::{self, Reply, Spell};
-use crate::syntax::{self, Colors, Lang};
+use crate::syntax::{self, Colors, Kind, Lang};
 use crate::sys;
-use crate::theme::{self, Palette, glyph};
-use crate::widgets::{Btn, CARD_RADIUS, Tone, card, dropdown, row_layout, section, toast, toggle};
-use eframe::egui::text::{CCursor, CCursorRange};
-use eframe::egui::text_edit::TextEditState;
-use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, Event, Galley, Id, Key, KeyboardShortcut, Layout,
-    Margin, Modifiers, Rect, RichText, Shape, Stroke, TextBuffer, UiBuilder, pos2, vec2,
+use crate::theme::{self, Color32, Palette, fonts, glyph};
+use crate::ui::{self, Btn, Tone, card, row, section, text};
+use gpui_kit::component::input::{
+    self as input, Editor, EditorState, FoldRange, GutterStyle,
+    HighlightStyleResolver, Input, InputEdit, InputEvent, InputHighlighter, InputState,
+    Rope, RopeExt, SpellChecker, TabSize,
 };
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
 use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle,
     RawWindowHandle, WindowHandle, WindowsDisplayHandle,
 };
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Problems and ideas: the Issues of the project on GitHub – opened in the default browser on a click (HeMiPad itself never goes online).
 const CONTACT: &str = "https://github.com/Hemal1k/HeMiPad/issues";
 const PROJECT: &str = "https://github.com/Hemal1k/HeMiPad";
 const RELEASES: &str = "https://github.com/Hemal1k/HeMiPad/releases";
-const CHECK: char = '\u{E73E}';
-/// The spell checker (with the dictionaries of Windows, ~60 MB) is let go after this long without typing.
-const SPELL_IDLE: Duration = Duration::from_secs(180);
+/// Texts longer than this are not colored (it would slow down typing).
+const MAX_COLORED: usize = 4_000_000;
+/// Longer texts are not wrapped (the editor wraps all lines at once, which takes seconds in a huge file).
+const MAX_WRAPPED: usize = 1_000_000;
+/// Set by the spell checker's thread: the window looks at its replies.
+static DIRTY: AtomicBool = AtomicBool::new(false);
 
-fn editor_id() -> Id {
-    Id::unique("hemipad-editor")
+actions!(
+    hemipad,
+    [
+        New,
+        NewWindow,
+        Open,
+        Save,
+        SaveAs,
+        PageSetup,
+        Print,
+        Exit,
+        UndoText,
+        RedoText,
+        CutText,
+        CopyText,
+        PasteText,
+        DeleteText,
+        SelectAllText,
+        Find,
+        ReplaceBar,
+        FindNext,
+        FindPrevious,
+        GoTo,
+        TimeDate,
+        WordWrap,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
+        StatusBar,
+        LineNumbers,
+        Spelling,
+        Syntax,
+    ]
+);
+
+/// The encoding chosen in the status bar (its place in `Encoding::ALL`).
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = hemipad, no_json)]
+pub struct SetEncoding(pub usize);
+
+/// The line endings chosen in the status bar (their place in `Eol::ALL`).
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = hemipad, no_json)]
+pub struct SetEol(pub usize);
+
+/// The shortcuts of Notepad (Ctrl+F and Ctrl+H are bound by the editor itself: caught in `render`).
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-n", New, None),
+        KeyBinding::new("ctrl-shift-n", NewWindow, None),
+        KeyBinding::new("ctrl-o", Open, None),
+        KeyBinding::new("ctrl-s", Save, None),
+        KeyBinding::new("ctrl-shift-s", SaveAs, None),
+        KeyBinding::new("ctrl-p", Print, None),
+        KeyBinding::new("ctrl-w", Exit, None),
+        KeyBinding::new("ctrl-f", Find, None),
+        KeyBinding::new("ctrl-h", ReplaceBar, None),
+        KeyBinding::new("f3", FindNext, None),
+        KeyBinding::new("shift-f3", FindPrevious, None),
+        KeyBinding::new("ctrl-g", GoTo, None),
+        KeyBinding::new("f5", TimeDate, None),
+        KeyBinding::new("alt-z", WordWrap, None),
+        KeyBinding::new("ctrl-=", ZoomIn, None),
+        KeyBinding::new("ctrl-+", ZoomIn, None),
+        KeyBinding::new("ctrl-shift-=", ZoomIn, None),
+        KeyBinding::new("ctrl--", ZoomOut, None),
+        KeyBinding::new("ctrl-0", ZoomReset, None),
+        KeyBinding::new("ctrl-1", ZoomReset, None),
+        KeyBinding::new("ctrl-l", LineNumbers, None),
+        KeyBinding::new("f7", Spelling, None),
+    ]);
 }
 
-fn find_field_id() -> Id {
-    Id::unique("hemipad-find")
-}
-
-/// A fast hash of the text (to know whether it changed and to cache its layout).
-fn hash(s: &str) -> u64 {
+/// A fast hash of the text (to know whether it changed, and which text the wrong words belong to).
+pub fn hash(s: &str) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64 ^ s.len() as u64;
     for c in s.as_bytes().chunks(8) {
         let mut w = [0u8; 8];
@@ -56,26 +128,6 @@ fn hash(s: &str) -> u64 {
         h ^= h >> 29;
     }
     h
-}
-
-/// The byte position of a character position.
-fn byte_at(text: &str, ch: usize) -> usize {
-    text.char_indices().nth(ch).map_or(text.len(), |(b, _)| b)
-}
-
-/// The selection as plain character positions, sorted.
-fn chars_of(r: CCursorRange) -> Range<usize> {
-    let r = r.as_sorted_char_range();
-    r.start.0..r.end.0
-}
-
-fn char_range_to_bytes(text: &str, r: &Range<usize>) -> Range<usize> {
-    let s = byte_at(text, r.start);
-    let e = s + text[s..]
-        .char_indices()
-        .nth(r.end - r.start)
-        .map_or(text.len() - s, |(b, _)| b);
-    s..e
 }
 
 #[derive(Clone)]
@@ -89,7 +141,7 @@ enum Pending {
 enum Dialog {
     SaveChanges(Pending),
     Reload,
-    GoTo(String),
+    GoTo,
     NoPrinter,
     /// A big file (path, size in bytes): open it anyway?
     BigFile(PathBuf, u64),
@@ -103,13 +155,6 @@ struct Toast {
     text: String,
     tone: Tone,
     until: Instant,
-}
-
-struct Find {
-    query: String,
-    replace: String,
-    show_replace: bool,
-    focus: bool,
 }
 
 #[derive(Clone)]
@@ -128,13 +173,16 @@ enum Act {
     Copy,
     Paste,
     Delete,
+    SelectAll,
     Find(bool),
     FindNext(bool),
     ReplaceOne,
     ReplaceAll,
     CloseFind,
+    ToggleReplace,
+    MatchCase,
+    WrapAround,
     GoTo,
-    SelectAll,
     TimeDate,
     WordWrap,
     Zoom(i32),
@@ -160,20 +208,150 @@ enum Act {
     Logging,
     OpenLog,
     OpenSettingsFolder,
+    /// A combo box of the settings opened (0 theme, 1 language) or closed.
+    Dropdown(Option<u8>),
+    /// A button of a dialog (its number; usize::MAX = closed without a choice).
+    DialogChoice(usize),
+    /// The menus of the menu bar (0 File, 1 Edit, 2 View) and of the status bar (3 encoding, 4 line endings, 5 zoom).
+    Menu(usize),
+    CloseMenu,
 }
 
-/// Line / column of the cursor and the size of the text, computed again only when they change.
-#[derive(Default)]
-struct Stats {
-    key: (u64, usize),
-    line: usize,
-    col: usize,
-    chars: usize,
+/// The coloring of the text for the editor: the colored ranges of `syntax::spans`, computed again after a change.
+struct PadHighlighter {
+    lang: Lang,
+    colors: Colors,
+    spans: Vec<(Range<usize>, Kind)>,
+    /// The wrong words are drawn here too (the editor itself underlines them only in plain text fields).
+    spell: Rc<RefCell<Core>>,
+    wavy: Hsla,
+    /// The text found by the find bar (shown also while the find bar has the keyboard).
+    found: Rc<RefCell<Option<Range<usize>>>>,
+    found_bg: Hsla,
+}
+
+impl InputHighlighter for PadHighlighter {
+    fn language(&self) -> SharedString {
+        "hemipad".into()
+    }
+
+    fn update(
+        &mut self,
+        _: Option<InputEdit>,
+        text: &Rope,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<EditorState>,
+    ) {
+        self.spans = if self.lang == Lang::Plain || text.len() > MAX_COLORED {
+            Vec::new()
+        } else {
+            syntax::spans(self.lang, &text.to_string())
+        };
+    }
+
+    fn styles(
+        &self,
+        range: &Range<usize>,
+        _: &dyn HighlightStyleResolver,
+    ) -> Vec<(Range<usize>, HighlightStyle)> {
+        let mut out = Vec::new();
+        let mut at = range.start;
+        let first = self.spans.partition_point(|(r, _)| r.end <= range.start);
+        for (r, k) in &self.spans[first..] {
+            if r.start >= range.end {
+                break;
+            }
+            let (s, e) = (r.start.max(range.start), r.end.min(range.end));
+            if s > at {
+                out.push((at..s, HighlightStyle::default()));
+            }
+            if e > s {
+                out.push((s..e, self.colors.style(*k)));
+                at = e;
+            }
+        }
+        if at < range.end {
+            out.push((at..range.end, HighlightStyle::default()));
+        }
+        let out = match self.spell.borrow().shown() {
+            Some(wrong) if !wrong.is_empty() => underline(out, &wrong, self.wavy),
+            _ => out,
+        };
+        match self.found.borrow().clone() {
+            Some(f) => mark(out, &f, self.found_bg),
+            None => out,
+        }
+    }
+
+    fn fold_ranges(&self, _: &Rope) -> Vec<FoldRange> {
+        Vec::new()
+    }
+}
+
+/// The runs with a red wavy line under the parts that are in `wrong` (sorted byte ranges).
+fn underline(
+    runs: Vec<(Range<usize>, HighlightStyle)>,
+    wrong: &[Range<usize>],
+    color: Hsla,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let mut out = Vec::with_capacity(runs.len() + 4);
+    for (r, style) in runs {
+        let mut at = r.start;
+        let first = wrong.partition_point(|w| w.end <= r.start);
+        for w in &wrong[first..] {
+            if w.start >= r.end {
+                break;
+            }
+            let (s, e) = (w.start.max(r.start), w.end.min(r.end));
+            if s > at {
+                out.push((at..s, style));
+            }
+            if e > s {
+                let mut wavy = style;
+                wavy.underline = Some(UnderlineStyle {
+                    color: Some(color),
+                    thickness: px(1.0),
+                    wavy: true,
+                });
+                out.push((s..e, wavy));
+                at = e;
+            }
+        }
+        if at < r.end {
+            out.push((at..r.end, style));
+        }
+    }
+    out
+}
+
+/// The runs with a background under `found`.
+fn mark(
+    runs: Vec<(Range<usize>, HighlightStyle)>,
+    found: &Range<usize>,
+    bg: Hsla,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let mut out = Vec::with_capacity(runs.len() + 2);
+    for (r, style) in runs {
+        let (s, e) = (found.start.max(r.start), found.end.min(r.end));
+        if s >= e {
+            out.push((r, style));
+            continue;
+        }
+        if s > r.start {
+            out.push((r.start..s, style));
+        }
+        let mut lit = style;
+        lit.background_color = Some(bg);
+        out.push((s..e, lit));
+        if e < r.end {
+            out.push((e..r.end, style));
+        }
+    }
+    out
 }
 
 pub struct HeMiPadApp {
-    /// Mica of Windows 11 behind the window (transparent background).
-    mica: bool,
     /// The item Open in HeMiPad is in the File Explorer menu.
     shell_menu: bool,
     /// Windows 11 with the full right-click menu of Windows 10 (for this user).
@@ -189,66 +367,140 @@ pub struct HeMiPadApp {
     /// Saving the settings failed (told once, until it works again).
     settings_failed: bool,
 
+    editor: Entity<EditorState>,
+    find_field: Entity<InputState>,
+    replace_field: Entity<InputState>,
+    goto_field: Entity<InputState>,
     path: Option<PathBuf>,
-    text: String,
     enc: Encoding,
     eol: Eol,
     lang: Lang,
     indent: String,
-    rev: u64,
+    /// The hash of the text now and when it was saved.
+    hash: u64,
     saved_hash: u64,
     modified: bool,
     mtime: Option<SystemTime>,
     title: String,
-
-    galley: Option<(u64, Arc<Galley>)>,
-    font_gen: u64,
-    stats: Stats,
-    selection: Range<usize>,
     lines: usize,
+    chars: usize,
+    /// The colors, the language and the zoom the editor was set up with last.
+    editor_look: Option<(Colors, Lang, bool)>,
 
-    find: Option<Find>,
+    find: bool,
+    show_replace: bool,
     dialog: Option<Dialog>,
     toast: Option<Toast>,
     about: bool,
-    highlight: Option<Range<usize>>,
-    scroll_to_cursor: bool,
-    inject: Vec<Event>,
+    dropdown: Option<u8>,
     allow_close: bool,
-    focused: bool,
-    refocus: bool,
 
-    spell: Option<Spell>,
-    spell_failed: bool,
-    spell_sent: u64,
-    spell_used: Instant,
-    /// Words ignored in this run (told again to a restarted spell checker).
-    ignored: Vec<String>,
+    spell: Rc<RefCell<Core>>,
+    spell_checker: Rc<dyn SpellChecker>,
+    spell_attached: bool,
+    /// "No dictionary" was told.
+    spell_told: bool,
+    /// The text is checked this long after typing stops.
     spell_due: Option<Instant>,
-    wrong: Vec<Range<usize>>,
-    wrong_rev: u64,
-    menu_word: Option<(Range<usize>, String)>,
-    suggestions: Option<(String, Vec<String>)>,
+    /// "No word wrap in a big file" was told for this file.
+    wrap_told: bool,
+    found: Rc<RefCell<Option<Range<usize>>>>,
+    /// The open menu (of the menu bar, the status bar or a right click).
+    menu: Option<ui::PopupMenu>,
+
+    focus: FocusHandle,
+    /// Where the menu buttons are (the menus open under them).
+    anchors: [Rc<Cell<Bounds<Pixels>>>; 6],
+    _subscriptions: Vec<Subscription>,
 }
 
 impl HeMiPadApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, file: Option<PathBuf>, s: Settings) -> Self {
+    pub fn new(file: Option<PathBuf>, s: Settings, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let source = theme::read_source(s.theme);
         let p = theme::palette(&source);
-        theme::install_fonts(&cc.egui_ctx);
-        theme::apply(&cc.egui_ctx, &p);
-        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        i18n::watch_shared(&cc.egui_ctx);
-        let hwnd = match cc.window_handle().map(|h| h.as_raw()) {
-            Ok(RawWindowHandle::Win32(w)) => w.hwnd.get(),
-            _ => 0,
+        let hwnd = window_hwnd(window);
+        theme::style_window(hwnd, &p);
+        apply_component_theme(&p, cx);
+        i18n::watch_shared();
+
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("hemipad")
+                .folding(false)
+                .indent_guides(false)
+                .line_number(s.line_numbers)
+                .soft_wrap(s.word_wrap)
+                .auto_close(false)
+                .context_menu(false)
+        });
+        let field = |hint: &str, window: &mut Window, cx: &mut Context<Self>| {
+            let hint = hint.to_string();
+            // the own menu of Windows 11 on a right click (field_input), not the Win32 one of the component
+            cx.new(|cx| InputState::new(window, cx).placeholder(hint).context_menu(false))
         };
-        let mica = theme::style_window(hwnd, &p, true);
+        let find_field = field(tr("Find", "Najít"), window, cx);
+        let replace_field = field(tr("Replace with", "Nahradit čím"), window, cx);
+        let goto_field = field("", window, cx);
+
+        let mut subs = Vec::new();
+        subs.push(cx.subscribe(&editor, |this, _, e: &InputEvent, cx| {
+            if let InputEvent::Change = e {
+                this.changed(cx);
+            }
+        }));
+        subs.push(cx.subscribe_in(&find_field, window, |this, _, e: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { shift, .. } = e {
+                this.act(vec![Act::FindNext(!shift)], window, cx);
+            }
+        }));
+        subs.push(cx.subscribe_in(&replace_field, window, |this, _, e: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = e {
+                this.act(vec![Act::ReplaceOne], window, cx);
+            }
+        }));
+        subs.push(cx.subscribe_in(&goto_field, window, |this, _, e: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = e {
+                this.act(vec![Act::DialogChoice(0)], window, cx);
+            }
+        }));
+        // the window gets the focus back: another program may have changed the file
+        subs.push(cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.check_disk(window, cx);
+            }
+        }));
+
+        // closing the window: ask about unsaved changes, remember the window
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            weak.update(cx, |this, cx| this.close_requested(window, cx))
+                .unwrap_or(true)
+        });
+
+        // the replies of the spell checker, the language and the theme
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                if this.update_in(cx, |app, window, cx| app.tick(window, cx)).is_err() {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+            }
+        })
+        .detach();
+
+        let spell = Rc::new(RefCell::new(Core::default()));
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| DIRTY.store(true, Ordering::Relaxed));
+        let spell_checker: Rc<dyn SpellChecker> = Rc::new(Checker {
+            core: spell.clone(),
+            wake,
+        });
+        let focus = cx.focus_handle();
         let mut app = HeMiPadApp {
-            mica,
             shell_menu: crate::shell_menu::is_on(),
             classic_on: crate::shell_menu::classic_is_on(),
-            win11: crate::sys::windows_11(),
+            win11: sys::windows_11(),
             p,
             source,
             theme_checked: Instant::now(),
@@ -256,47 +508,46 @@ impl HeMiPadApp {
             saved_settings: s.clone(),
             settings_failed: false,
             s,
+            editor,
+            find_field,
+            replace_field,
+            goto_field,
             path: None,
-            text: String::new(),
             enc: Encoding::Utf8,
             eol: Eol::CrLf,
             lang: Lang::Plain,
             indent: "\t".into(),
-            rev: 1,
+            hash: hash(""),
             saved_hash: hash(""),
             modified: false,
             mtime: None,
             title: String::new(),
-            galley: None,
-            font_gen: 0,
-            stats: Stats::default(),
-            selection: 0..0,
             lines: 1,
-            find: None,
+            chars: 0,
+            editor_look: None,
+            find: false,
+            show_replace: false,
             dialog: None,
             toast: None,
             about: false,
-            highlight: None,
-            scroll_to_cursor: false,
-            inject: Vec::new(),
+            dropdown: None,
             allow_close: false,
-            focused: true,
-            refocus: false,
-            spell: None,
-            spell_failed: false,
-            spell_sent: 0,
-            spell_used: Instant::now(),
-            ignored: Vec::new(),
+            spell,
+            spell_checker,
+            spell_attached: false,
+            spell_told: false,
             spell_due: None,
-            wrong: Vec::new(),
-            wrong_rev: 0,
-            menu_word: None,
-            suggestions: None,
+            wrap_told: false,
+            menu: None,
+            found: Rc::default(),
+            focus,
+            anchors: Default::default(),
+            _subscriptions: subs,
         };
-        app.reset_editor(&cc.egui_ctx, 0);
+        app.setup_editor(window, cx);
         if let Some(f) = file {
             if f.exists() {
-                app.open(&cc.egui_ctx, &f);
+                app.open(&f, window, cx);
             } else {
                 app.lang = Lang::from_path(&f);
                 app.path = Some(f);
@@ -309,8 +560,74 @@ impl HeMiPadApp {
                 );
             }
         }
-        app.request_focus(&cc.egui_ctx);
+        app.focus_editor(window, cx);
         app
+    }
+
+    /// One look at what changed: the replies of the spell checker, the shared language, the theme, the toast.
+    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut changed = false;
+        // another HeMi app switched the shared language: this app's setting follows it
+        if self.s.language != i18n::choice() {
+            self.s.language = i18n::choice();
+            let _ = self.s.save();
+            self.saved_settings.language = self.s.language;
+            changed = true;
+        }
+        if DIRTY.swap(false, Ordering::Relaxed) {
+            let fresh = {
+                let mut core = self.spell.borrow_mut();
+                core.poll();
+                std::mem::take(&mut core.fresh)
+            };
+            if fresh {
+                // the editor asks again (and gets the wrong words now)
+                self.editor.update(cx, |e, cx| {
+                    e.set_spell_checker(Some(self.spell_checker.clone()), cx);
+                    e.refresh(cx);
+                });
+            }
+            changed = true;
+        }
+        let not_added = std::mem::take(&mut self.spell.borrow_mut().not_added);
+        for w in not_added {
+            self.toast(
+                tr(
+                    "“{w}” could not be added to the dictionary of Windows.",
+                    "„{w}“ se nepodařilo přidat do slovníku Windows.",
+                )
+                .replace("{w}", &w),
+                Tone::Critical,
+            );
+            changed = true;
+        }
+        if self.spell.borrow().failed && !self.spell_told {
+            self.spell_told = true;
+            self.toast(
+                tr(
+                    "Windows has no spell checking dictionary for Czech or English.",
+                    "Windows nemá slovník kontroly pravopisu pro češtinu ani angličtinu.",
+                ),
+                Tone::Caution,
+            );
+            changed = true;
+        }
+        if self.spell_due.is_some_and(|t| Instant::now() >= t) {
+            self.spell_due = None;
+            if self.spell_attached {
+                let text = self.text(cx);
+                self.spell_checker.misspelled_words(&text, cx);
+            }
+        }
+        self.spell.borrow_mut().idle();
+        changed |= self.follow_theme(window, cx, false);
+        if self.toast.as_ref().is_some_and(|t| Instant::now() > t.until) {
+            self.toast = None;
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
     }
 
     // ------------------------------------------------------------------ the document
@@ -323,44 +640,123 @@ impl HeMiPadApp {
             .unwrap_or_else(|| tr("Untitled", "Bez názvu").to_string())
     }
 
-    /// A new editor state: the cursor at `cursor`, an empty undo history sized to the text
-    /// (each undo step keeps a copy of the text, so big files keep fewer steps).
-    fn reset_editor(&mut self, ctx: &egui::Context, cursor: usize) {
-        let mut st = TextEditState::default();
-        let max_undos = (64_000_000 / self.text.len().max(1)).clamp(4, 100);
-        st.set_undoer(egui::util::undoer::Undoer::with_settings(
-            egui::util::undoer::Settings {
-                max_undos,
-                ..Default::default()
-            },
-        ));
-        st.cursor
-            .set_char_range(Some(CCursorRange::one(CCursor::new(cursor))));
-        st.store(ctx, editor_id());
-        self.selection = cursor..cursor;
+    fn text(&self, cx: &App) -> String {
+        self.editor.read(cx).value().to_string()
     }
 
-    fn changed(&mut self) {
-        self.rev += 1;
-        self.modified = hash(&self.text) != self.saved_hash;
-        self.highlight = None;
-        self.lines = self.text.bytes().filter(|&b| b == b'\n').count() + 1;
-        if self.spell_on() {
+    /// The text changed (typed, or put there by HeMiPad).
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        let text = self.text(cx);
+        self.hash = hash(&text);
+        self.modified = self.hash != self.saved_hash;
+        self.lines = text.bytes().filter(|&b| b == b'\n').count() + 1;
+        self.chars = text.chars().count();
+        self.spell.borrow_mut().current = self.hash;
+        *self.found.borrow_mut() = None;
+        self.attach_spelling(text.len(), cx);
+        if self.spell_attached {
             self.spell_due = Some(Instant::now() + Duration::from_millis(700));
+        }
+        cx.notify();
+    }
+
+    fn spell_on(&self, len: usize) -> bool {
+        self.s.spelling
+            && self.lang.is_prose()
+            && !self.spell.borrow().failed
+            && len <= crate::spell::MAX_LEN
+    }
+
+    /// The spell checker in the editor while spelling is on for this text, else not (the dictionaries leave the memory).
+    fn attach_spelling(&mut self, len: usize, cx: &mut Context<Self>) {
+        let on = self.spell_on(len);
+        if on == self.spell_attached {
+            return;
+        }
+        self.spell_attached = on;
+        if on {
+            self.spell_due = Some(Instant::now());
+        }
+        let checker = on.then(|| self.spell_checker.clone());
+        self.editor
+            .update(cx, |e, cx| e.set_spell_checker(checker, cx));
+        if !on {
+            self.spell.borrow_mut().spell = None;
         }
     }
 
-    fn after_load(&mut self) {
-        self.saved_hash = hash(&self.text);
-        self.changed();
-        self.modified = false;
-        self.indent = indent_unit(&self.text, self.lang);
-        self.wrong.clear();
-        self.galley = None;
-        self.spell_due = Some(Instant::now());
+    /// The editor as the settings say: line numbers, word wrap, the indentation of the file, the colors.
+    fn setup_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let colors = Colors::new(self.p.light, self.p.text, self.p.text2);
+        let lang = if self.s.syntax { self.lang } else { Lang::Plain };
+        let len = self.editor.read(cx).text().len();
+        let line_numbers = self.s.line_numbers;
+        let wrap = self.s.word_wrap && len <= MAX_WRAPPED;
+        if self.s.word_wrap && !wrap && !self.wrap_told {
+            self.wrap_told = true;
+            self.toast(
+                tr(
+                    "Word wrap is off for files over 1 MB – it would make HeMiPad slow.",
+                    "U souborů nad 1 MB je zalamování řádků vypnuté – HeMiPad by se zpomalil.",
+                ),
+                Tone::Caution,
+            );
+        }
+        let tab = if self.indent == "\t" {
+            TabSize {
+                tab_size: 4,
+                hard_tabs: true,
+            }
+        } else {
+            TabSize {
+                tab_size: self.indent.len().max(1),
+                hard_tabs: false,
+            }
+        };
+        let (spell, wavy) = (self.spell.clone(), Hsla::from(self.p.critical));
+        let (found, found_bg) = (self.found.clone(), Hsla::from(self.p.accent.alpha(0x66)));
+        let look = (colors, lang, true);
+        let new_look = self.editor_look != Some(look);
+        self.editor_look = Some(look);
+        self.editor.update(cx, |e, cx| {
+            e.set_line_number(line_numbers, window, cx);
+            e.set_soft_wrap(wrap, window, cx);
+            e.set_tab_size(tab, cx);
+            if new_look {
+                let factory: input::InputHighlighterFactory = Rc::new(move |_| {
+                    Some(Box::new(PadHighlighter {
+                        lang,
+                        colors,
+                        spans: Vec::new(),
+                        spell: spell.clone(),
+                        wavy,
+                        found: found.clone(),
+                        found_bg,
+                    }) as Box<dyn InputHighlighter>)
+                });
+                e.set_highlighter_factory(factory, cx);
+            }
+        });
+        self.attach_spelling(len, cx);
     }
 
-    fn load(&mut self, ctx: &egui::Context, path: &Path, forced: Option<Encoding>) {
+    /// The text of a file (or a new one) in the editor: the cursor at `cursor` (bytes), no undo history.
+    fn put_text(&mut self, text: &str, cursor: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |e, cx| {
+            e.set_value(text, window, cx);
+            e.set_selected_range(cursor..cursor, cx);
+        });
+        self.saved_hash = hash(text);
+        self.indent = indent_unit(text, self.lang);
+        self.wrap_told = false;
+        // the wrong words of the old text are not those of this one
+        self.spell_attached = false;
+        self.editor.update(cx, |e, cx| e.set_spell_checker(None, cx));
+        self.setup_editor(window, cx);
+        self.changed(cx);
+    }
+
+    fn load(&mut self, path: &Path, forced: Option<Encoding>, window: &mut Window, cx: &mut Context<Self>) {
         match doc::load(path, forced) {
             Ok(l) => {
                 // the log itself opened in HeMiPad: not written in it (the window would see it change at once)
@@ -371,26 +767,26 @@ impl HeMiPadApp {
                         l.encoding.label()
                     ));
                 }
-                self.text = l.text;
                 self.enc = l.encoding;
                 self.eol = l.eol;
                 self.lang = Lang::from_path(path);
                 self.path = Some(std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
                 self.mtime = doc::modified_time(path);
-                self.after_load();
+                let mut text = l.text;
+                let saved = hash(&text);
                 let mut cursor = 0;
                 // .LOG: Notepad adds the time and date at the end on every opening
-                if self.text.starts_with(".LOG") {
-                    if !self.text.ends_with('\n') {
-                        self.text.push('\n');
+                if text.starts_with(".LOG") {
+                    if !text.ends_with('\n') {
+                        text.push('\n');
                     }
-                    self.text.push_str(&sys::time_date());
-                    self.text.push('\n');
-                    cursor = self.text.chars().count();
-                    self.changed();
-                    self.scroll_to_cursor = true;
+                    text.push_str(&sys::time_date());
+                    text.push('\n');
+                    cursor = text.len();
                 }
-                self.reset_editor(ctx, cursor);
+                self.put_text(&text, cursor, window, cx);
+                self.saved_hash = saved;
+                self.modified = self.hash != saved;
                 if l.lossy {
                     let t = tr(
                         "Some bytes of the file cannot be read as {enc} (they show as “�”) – saving the file will change them.",
@@ -411,29 +807,27 @@ impl HeMiPadApp {
     }
 
     /// Opens a file the user picked: a big one only after a question (a huge one is refused by doc::load).
-    fn open(&mut self, ctx: &egui::Context, path: &Path) {
+    fn open(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let size = doc::size(path);
         if size > doc::ASK_OPEN && size <= doc::MAX_OPEN {
             self.dialog = Some(Dialog::BigFile(path.to_path_buf(), size));
         } else {
-            self.load(ctx, path, None);
+            self.load(path, None, window, cx);
         }
     }
 
-    fn new_doc(&mut self, ctx: &egui::Context) {
-        self.text.clear();
+    fn new_doc(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.path = None;
         self.enc = Encoding::Utf8;
         self.eol = Eol::CrLf;
         self.lang = Lang::Plain;
         self.mtime = None;
-        self.after_load();
-        self.reset_editor(ctx, 0);
+        self.put_text("", 0, window, cx);
     }
 
     /// Saves; asks for a name when there is none or `as_new`. `then` runs after a successful save
     /// (it may come later, after a question about the file).
-    fn save(&mut self, ctx: &egui::Context, as_new: bool, then: Option<Pending>) {
+    fn save(&mut self, as_new: bool, then: Option<Pending>, window: &mut Window, cx: &mut Context<Self>) {
         let path = match (&self.path, as_new) {
             (Some(p), false) => p.clone(),
             _ => {
@@ -465,18 +859,19 @@ impl HeMiPadApp {
                 }
             }
         };
-        self.save_checked(ctx, path, then, false, false);
+        self.save_checked(path, then, false, false, window, cx);
     }
 
     /// Before writing: another program changed the file (`changed_ok` = the user said overwrite), or characters
     /// would be lost in ANSI / OEM (`lossy_ok` = the user said save anyway). Each asks first, as Notepad does.
     fn save_checked(
         &mut self,
-        ctx: &egui::Context,
         path: PathBuf,
         then: Option<Pending>,
         changed_ok: bool,
         lossy_ok: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) {
         if !changed_ok && self.path.as_ref() == Some(&path) {
             let now = doc::modified_time(&path);
@@ -485,21 +880,22 @@ impl HeMiPadApp {
                 return;
             }
         }
-        if !lossy_ok && doc::loses_characters(&self.text, self.enc) {
+        let text = self.text(cx);
+        if !lossy_ok && doc::loses_characters(&text, self.enc) {
             self.dialog = Some(Dialog::Lossy(path, then));
             return;
         }
-        if self.write(&path)
+        if self.write(&path, &text, window, cx)
             && let Some(p) = then
         {
-            self.run_pending(ctx, p);
+            self.run_pending(p, window, cx);
         }
     }
 
     /// Writes the file. False when it failed (told in a message).
-    fn write(&mut self, path: &Path) -> bool {
+    fn write(&mut self, path: &Path, text: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let path = path.to_path_buf();
-        match doc::save(&path, &self.text, self.enc, self.eol) {
+        match doc::save(&path, text, self.enc, self.eol) {
             Ok(lossy) => {
                 if log::file().is_none_or(|f| !same_file(&f, &path)) {
                     log::write(&format!(
@@ -511,11 +907,12 @@ impl HeMiPadApp {
                 }
                 if self.path.as_ref() != Some(&path) {
                     self.lang = Lang::from_path(&path);
-                    self.indent = indent_unit(&self.text, self.lang);
+                    self.indent = indent_unit(text, self.lang);
+                    self.path = Some(path.clone());
+                    self.setup_editor(window, cx);
                 }
-                self.path = Some(path.clone());
-                self.saved_hash = hash(&self.text);
-                self.modified = false;
+                self.saved_hash = hash(text);
+                self.modified = self.hash != self.saved_hash;
                 self.mtime = doc::modified_time(&path);
                 if lossy {
                     let t = tr(
@@ -540,17 +937,17 @@ impl HeMiPadApp {
         }
     }
 
-    fn guard(&mut self, ctx: &egui::Context, p: Pending) {
+    fn guard(&mut self, p: Pending, window: &mut Window, cx: &mut Context<Self>) {
         if self.modified {
             self.dialog = Some(Dialog::SaveChanges(p));
         } else {
-            self.run_pending(ctx, p);
+            self.run_pending(p, window, cx);
         }
     }
 
-    fn run_pending(&mut self, ctx: &egui::Context, p: Pending) {
+    fn run_pending(&mut self, p: Pending, window: &mut Window, cx: &mut Context<Self>) {
         match p {
-            Pending::New => self.new_doc(ctx),
+            Pending::New => self.new_doc(window, cx),
             Pending::Open => {
                 let mut d = rfd::FileDialog::new()
                     .set_parent(&Parent(self.hwnd))
@@ -564,16 +961,17 @@ impl HeMiPadApp {
                     d = d.set_directory(dir);
                 }
                 if let Some(f) = d.pick_file() {
-                    self.open(ctx, &f);
+                    self.open(&f, window, cx);
                 }
             }
-            Pending::OpenPath(f) => self.open(ctx, &f),
+            Pending::OpenPath(f) => self.open(&f, window, cx),
             Pending::Close => {
                 self.allow_close = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                window.remove_window();
+                return;
             }
         }
-        self.request_focus(ctx);
+        self.focus_editor(window, cx);
     }
 
     fn toast(&mut self, text: impl Into<String>, tone: Tone) {
@@ -606,8 +1004,12 @@ impl HeMiPadApp {
         }
     }
 
-    /// Writes the settings; tells about a failure once a run (they are saved after every change).
+    /// Writes the settings when they changed; tells about a failure once a run.
     fn save_settings(&mut self) {
+        if self.s == self.saved_settings {
+            return;
+        }
+        self.saved_settings = self.s.clone();
         match self.s.save() {
             Ok(()) => self.settings_failed = false,
             Err(e) if !self.settings_failed => {
@@ -626,218 +1028,53 @@ impl HeMiPadApp {
 
     // ------------------------------------------------------------------ editing
 
-    /// The keyboard goes back to the text, now and once more in the next frame
-    /// (a click on a menu item takes the focus away at the end of its frame).
-    fn request_focus(&mut self, ctx: &egui::Context) {
-        ctx.memory_mut(|m| m.request_focus(editor_id()));
-        self.refocus = true;
-        ctx.request_repaint();
+    fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |e, cx| e.focus(window, cx));
     }
 
-    fn state(&self, ctx: &egui::Context) -> TextEditState {
-        TextEditState::load(ctx, editor_id()).unwrap_or_default()
+    /// Selects the bytes `r` (the editor scrolls to them).
+    fn select(&mut self, r: Range<usize>, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |e, cx| e.set_selected_range(r, cx));
     }
 
-    /// Selects `r` (characters) and scrolls to it.
-    fn select(&mut self, ctx: &egui::Context, r: Range<usize>) {
-        let mut st = self.state(ctx);
-        st.cursor.set_char_range(Some(CCursorRange::two(
-            CCursor::new(r.start),
-            CCursor::new(r.end),
-        )));
-        st.store(ctx, editor_id());
-        self.selection = r;
-        self.scroll_to_cursor = true;
+    fn selection(&self, cx: &App) -> Range<usize> {
+        self.editor.read(cx).selected_range()
     }
 
-    /// Replaces the characters `r` with `with` as one step that Undo takes back; the new text is selected or not.
-    fn edit(&mut self, ctx: &egui::Context, r: Range<usize>, with: &str, select: bool) {
-        let mut st = self.state(ctx);
-        let before = st.cursor.char_range().unwrap_or_default();
-        let mut undoer = st.undoer();
-        undoer.add_undo(&(before, self.text.clone()));
-        let b = char_range_to_bytes(&self.text, &r);
-        self.text.replace_range(b, with);
-        let end = r.start + with.chars().count();
-        let after = if select {
-            CCursorRange::two(CCursor::new(r.start), CCursor::new(end))
-        } else {
-            CCursorRange::one(CCursor::new(end))
-        };
-        undoer.add_undo(&(after, self.text.clone()));
-        st.set_undoer(undoer);
-        st.cursor.set_char_range(Some(after));
-        st.store(ctx, editor_id());
-        self.selection = chars_of(after);
-        self.changed();
-        self.scroll_to_cursor = true;
+    fn selected_text(&self, cx: &App) -> String {
+        self.editor.read(cx).selected_text().to_string()
     }
 
-    fn selected_text(&self) -> &str {
-        if self.selection.is_empty() {
-            return "";
-        }
-        let b = char_range_to_bytes(&self.text, &self.selection);
-        &self.text[b]
-    }
-
-    /// Keys typed into the editor that HeMiPad handles itself: Enter keeps the indentation,
-    /// Tab indents the selected lines (or with spaces when the file uses them), Shift+Tab takes it back.
-    fn editor_keys(&mut self, ctx: &egui::Context) {
-        if !ctx.memory(|m| m.has_focus(editor_id())) {
-            return;
-        }
-        let sel = self
-            .state(ctx)
-            .cursor
-            .char_range()
-            .map(chars_of)
-            .unwrap_or(0..0);
-        let b0 = byte_at(&self.text, sel.start);
-        let b1 = byte_at(&self.text, sel.end);
-        let multi = self.text[b0..b1].contains('\n');
-        let line_start = self.text[..b0].rfind('\n').map_or(0, |p| p + 1);
-        let lead: String = self.text[line_start..b0]
-            .chars()
-            .take_while(|c| *c == ' ' || *c == '\t')
-            .collect();
-        let unit = self.indent.clone();
-        let mut block_tab = None;
-        // replaced where they are, so keys typed in the same frame keep their order
-        ctx.input_mut(|i| {
-            i.events.retain_mut(|e| match e {
-                Event::Key {
-                    key: Key::Enter,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } if modifiers.is_none() || *modifiers == Modifiers::SHIFT => {
-                    *e = Event::Paste(format!("\n{lead}"));
-                    true
-                }
-                Event::Key {
-                    key: Key::Tab,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } if modifiers.is_none() || *modifiers == Modifiers::SHIFT => {
-                    if multi || modifiers.shift {
-                        block_tab = Some(modifiers.shift);
-                        false
-                    } else {
-                        *e = Event::Paste(unit.clone());
-                        true
-                    }
-                }
-                _ => true,
-            });
+    /// Replaces the bytes `r` with `with` as one step that Undo takes back.
+    fn edit(&mut self, r: Range<usize>, with: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |e, cx| {
+            e.set_selected_range(r, cx);
+            e.replace(with.to_string(), window, cx);
         });
-        if let Some(shift) = block_tab {
-            {
-                // the whole lines of the selection
-                let ls = line_start;
-                let le = if b1 > b0 && self.text[..b1].ends_with('\n') {
-                    b1 - 1
-                } else {
-                    self.text[b1..]
-                        .find('\n')
-                        .map_or(self.text.len(), |p| b1 + p)
-                };
-                let block = &self.text[ls..le];
-                let new: Vec<String> = block
-                    .split('\n')
-                    .map(|l| {
-                        if shift {
-                            if let Some(r) = l.strip_prefix('\t') {
-                                r.to_string()
-                            } else {
-                                let n = l
-                                    .chars()
-                                    .take_while(|c| *c == ' ')
-                                    .count()
-                                    .min(unit.len().max(1));
-                                l[n..].to_string()
-                            }
-                        } else if l.is_empty() {
-                            String::new()
-                        } else {
-                            format!("{unit}{l}")
-                        }
-                    })
-                    .collect();
-                let new = new.join("\n");
-                if new != block {
-                    let cs = self.text[..ls].chars().count();
-                    let ce = cs + block.chars().count();
-                    self.edit(ctx, cs..ce, &new, multi);
-                }
-            }
-        }
+    }
+
+    /// A command of the editor (Undo, Cut…), as if its shortcut were pressed in the text.
+    fn editor_action(&self, a: Box<dyn Action>, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_editor(window, cx);
+        window.dispatch_action(a, cx);
     }
 
     // ------------------------------------------------------------------ find
 
-    /// The next match of the query from the selection (characters), or None.
-    fn find_match(&self, query: &str, forward: bool) -> Option<Range<usize>> {
+    fn find_next(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.find_field.read(cx).value().to_string();
         if query.is_empty() {
-            return None;
-        }
-        let fold = |c: char| {
-            if self.s.match_case {
-                c
-            } else {
-                c.to_lowercase().next().unwrap_or(c)
-            }
-        };
-        let q: Vec<char> = query.chars().map(fold).collect();
-        let hay: Vec<char> = self.text.chars().map(fold).collect();
-        if q.len() > hay.len() {
-            return None;
-        }
-        let last = hay.len() - q.len();
-        let at = |i: usize| hay[i..i + q.len()] == q[..];
-        let wrap = self.s.wrap_around;
-        if forward {
-            let from = self.selection.end.min(last + 1);
-            (from..=last).find(|&i| at(i)).or_else(|| {
-                if wrap {
-                    (0..from.min(last + 1)).find(|&i| at(i))
-                } else {
-                    None
-                }
-            })
-        } else {
-            let to = self.selection.start.min(last + 1);
-            (0..to).rev().find(|&i| at(i)).or_else(|| {
-                if wrap {
-                    (to..=last).rev().find(|&i| at(i))
-                } else {
-                    None
-                }
-            })
-        }
-        .map(|i| i..i + q.len())
-    }
-
-    fn find_next(&mut self, ctx: &egui::Context, forward: bool) {
-        let Some(query) = self
-            .find
-            .as_ref()
-            .map(|f| f.query.clone())
-            .filter(|q| !q.is_empty())
-        else {
-            self.find = Some(Find {
-                query: self.selected_text().to_string(),
-                replace: String::new(),
-                show_replace: false,
-                focus: true,
-            });
+            self.act(vec![Act::Find(false)], window, cx);
             return;
-        };
-        match self.find_match(&query, forward) {
+        }
+        let text = self.text(cx);
+        let sel = self.selection(cx);
+        match find_in(&text, &query, &sel, forward, self.s.match_case, self.s.wrap_around) {
             Some(r) => {
-                self.select(ctx, r.clone());
-                self.highlight = Some(r);
+                *self.found.borrow_mut() = Some(r.clone());
+                self.select(r, cx);
+                self.editor.update(cx, |e, cx| e.refresh(cx));
             }
             None => self.toast(
                 tr("Cannot find “{q}”.", "„{q}“ nelze najít.").replace("{q}", &query),
@@ -846,8 +1083,8 @@ impl HeMiPadApp {
         }
     }
 
-    fn matches_selection(&self, query: &str) -> bool {
-        let sel = self.selected_text();
+    fn matches_selection(&self, query: &str, cx: &App) -> bool {
+        let sel = self.selected_text(cx);
         if self.s.match_case {
             sel == query
         } else {
@@ -855,51 +1092,27 @@ impl HeMiPadApp {
         }
     }
 
-    fn replace_one(&mut self, ctx: &egui::Context) {
-        let Some(f) = &self.find else { return };
-        let (q, r) = (f.query.clone(), f.replace.clone());
+    fn replace_one(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let q = self.find_field.read(cx).value().to_string();
+        let r = self.replace_field.read(cx).value().to_string();
         if q.is_empty() {
             return;
         }
-        if self.matches_selection(&q) {
-            let sel = self.selection.clone();
-            self.edit(ctx, sel, &r, false);
+        if self.matches_selection(&q, cx) {
+            let sel = self.selection(cx);
+            self.edit(sel, &r, window, cx);
         }
-        self.find_next(ctx, true);
+        self.find_next(true, window, cx);
     }
 
-    fn replace_all(&mut self, ctx: &egui::Context) {
-        let Some(f) = &self.find else { return };
-        let (q, r) = (f.query.clone(), f.replace.clone());
+    fn replace_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let q = self.find_field.read(cx).value().to_string();
+        let r = self.replace_field.read(cx).value().to_string();
         if q.is_empty() {
             return;
         }
-        let fold = |c: char| {
-            if self.s.match_case {
-                c
-            } else {
-                c.to_lowercase().next().unwrap_or(c)
-            }
-        };
-        let qf: Vec<char> = q.chars().map(fold).collect();
-        let chars: Vec<char> = self.text.chars().collect();
-        let mut out = String::with_capacity(self.text.len());
-        let (mut i, mut n) = (0, 0);
-        while i < chars.len() {
-            if i + qf.len() <= chars.len()
-                && chars[i..i + qf.len()]
-                    .iter()
-                    .map(|&c| fold(c))
-                    .eq(qf.iter().copied())
-            {
-                out.push_str(&r);
-                i += qf.len();
-                n += 1;
-            } else {
-                out.push(chars[i]);
-                i += 1;
-            }
-        }
+        let text = self.text(cx);
+        let (out, n) = replace_in(&text, &q, &r, self.s.match_case);
         if n == 0 {
             self.toast(
                 tr("Cannot find “{q}”.", "„{q}“ nelze najít.").replace("{q}", &q),
@@ -907,1134 +1120,741 @@ impl HeMiPadApp {
             );
             return;
         }
-        let len = chars.len();
-        self.edit(ctx, 0..len, &out, false);
-        self.select(ctx, 0..0);
+        self.editor.update(cx, |e, cx| {
+            e.replace_all(out, window, cx);
+            e.set_selected_range(0..0, cx);
+        });
         self.toast(
             tr("Replaced: {n}", "Nahrazeno: {n}").replace("{n}", &n.to_string()),
             Tone::Success,
         );
     }
 
-    // ------------------------------------------------------------------ spelling
-
-    fn spell_on(&self) -> bool {
-        self.s.spelling
-            && self.lang.is_prose()
-            && !self.spell_failed
-            && self.text.len() <= spell::MAX_LEN
-    }
-
-    fn spell_tick(&mut self, ctx: &egui::Context) {
-        let mut not_added = None;
-        if let Some(sp) = &self.spell {
-            while let Ok(r) = sp.rx.try_recv() {
-                match r {
-                    Reply::Checked(rev, wrong) => {
-                        if rev == self.rev {
-                            self.wrong = wrong;
-                            self.wrong_rev = rev;
-                        }
-                    }
-                    Reply::Suggestions(w, s) => self.suggestions = Some((w, s)),
-                    Reply::NotAdded(w) => not_added = Some(w),
-                }
-            }
-        }
-        if let Some(w) = not_added {
-            self.toast(
-                tr(
-                    "“{w}” could not be added to the dictionary of Windows.",
-                    "„{w}“ se nepodařilo přidat do slovníku Windows.",
-                )
-                .replace("{w}", &w),
-                Tone::Critical,
-            );
-        }
-        if !self.spell_on() {
-            // not needed (off, or JSON / YAML…): the dictionaries of Windows leave the memory
-            self.spell = None;
-            return;
-        }
-        let now = Instant::now();
-        let Some(due) = self.spell_due else {
-            // nothing typed for a while: give the memory back, it starts again with the next change
-            if self.spell.is_some() {
-                let idle = now.duration_since(self.spell_used);
-                if idle >= SPELL_IDLE {
-                    self.spell = None;
-                } else {
-                    ctx.request_repaint_after(SPELL_IDLE - idle);
-                }
-            }
-            return;
-        };
-        if now < due {
-            ctx.request_repaint_after(due - now);
-            return;
-        }
-        self.spell_due = None;
-        if self.spell_sent == self.rev && self.wrong_rev == self.rev {
-            return;
-        }
-        // no words, no dictionary
-        if !self.text.chars().any(char::is_alphabetic) {
-            self.wrong.clear();
-            self.wrong_rev = self.rev;
-            return;
-        }
-        if !self.ensure_spell(ctx) {
-            return;
-        }
-        if let Some(sp) = &self.spell {
-            sp.check(self.rev, self.text.clone());
-            self.spell_sent = self.rev;
-            self.spell_used = now;
-        }
-    }
-
-    /// Starts the spell checker if it is not running (the words ignored before are ignored again).
-    fn ensure_spell(&mut self, ctx: &egui::Context) -> bool {
-        if self.spell.is_some() {
-            return true;
-        }
-        let c = ctx.clone();
-        self.spell = Spell::start(move || c.request_repaint());
-        match &self.spell {
-            Some(sp) => {
-                for w in &self.ignored {
-                    sp.ignore(w.clone());
-                }
-                self.spell_used = Instant::now();
-                true
-            }
-            None => {
-                self.spell_failed = true;
-                self.toast(
-                    tr(
-                        "Windows has no spell checking dictionary for Czech or English.",
-                        "Windows nemá slovník kontroly pravopisu pro češtinu ani angličtinu.",
-                    ),
-                    Tone::Caution,
-                );
-                false
-            }
-        }
-    }
-
     // ------------------------------------------------------------------ the window
 
-    fn follow_theme(&mut self, ctx: &egui::Context, now: bool) {
+    /// Light / dark or the accent color changed (in Windows or in the settings): the new colors at once.
+    fn follow_theme(&mut self, window: &mut Window, cx: &mut Context<Self>, now: bool) -> bool {
         if !now && self.theme_checked.elapsed() < Duration::from_secs(2) {
-            return;
+            return false;
         }
         self.theme_checked = Instant::now();
         let source = theme::read_source(self.s.theme);
-        if source != self.source {
-            self.source = source;
-            self.p = theme::palette(&source);
-            theme::apply(ctx, &self.p);
-            self.mica = theme::style_window(self.hwnd, &self.p, true);
-            self.galley = None;
+        if source == self.source {
+            return false;
         }
-    }
-
-    /// The background of the window: transparent where Windows 11 shows Mica, else the color of the theme.
-    fn backdrop(&self) -> Color32 {
-        if self.mica {
-            Color32::TRANSPARENT
-        } else {
-            self.p.bg
-        }
+        self.source = source;
+        self.p = theme::palette(&source);
+        theme::style_window(self.hwnd, &self.p);
+        apply_component_theme(&self.p, cx);
+        self.setup_editor(window, cx);
+        true
     }
 
     fn font_px(&self) -> f32 {
         (self.s.font.size * 96.0 / 72.0 * self.s.zoom).max(4.0)
     }
 
-    fn shortcuts(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
-        let ctrl = Modifiers::COMMAND;
-        let cs = Modifiers::COMMAND | Modifiers::SHIFT;
-        let list: [(Modifiers, Key, Act); 22] = [
-            (cs, Key::N, Act::NewWindow),
-            (cs, Key::S, Act::SaveAs),
-            (Modifiers::SHIFT, Key::F3, Act::FindNext(false)),
-            (ctrl, Key::N, Act::New),
-            (ctrl, Key::O, Act::Open),
-            (ctrl, Key::S, Act::Save),
-            (ctrl, Key::P, Act::Print),
-            (ctrl, Key::F, Act::Find(false)),
-            (ctrl, Key::H, Act::Find(true)),
-            (ctrl, Key::G, Act::GoTo),
-            (Modifiers::NONE, Key::F3, Act::FindNext(true)),
-            (Modifiers::NONE, Key::F5, Act::TimeDate),
-            (ctrl, Key::Plus, Act::Zoom(1)),
-            (ctrl, Key::Equals, Act::Zoom(1)),
-            (ctrl, Key::Minus, Act::Zoom(-1)),
-            (ctrl, Key::Num0, Act::Zoom(0)),
-            (ctrl, Key::W, Act::Exit),
-            (ctrl, Key::Num1, Act::Zoom(0)),
-            (Modifiers::NONE, Key::Escape, Act::CloseFind),
-            (Modifiers::ALT, Key::Z, Act::WordWrap),
-            (ctrl, Key::L, Act::LineNumbers),
-            (Modifiers::NONE, Key::F7, Act::Spelling),
-        ];
-        let modal = self.dialog.is_some();
-        ctx.input_mut(|i| {
-            for (m, k, a) in list {
-                if modal {
-                    continue;
-                }
-                if matches!(a, Act::CloseFind) && self.find.is_none() {
-                    continue;
-                }
-                if i.consume_shortcut(&KeyboardShortcut::new(m, k)) {
-                    acts.push(a);
-                }
+    /// Another program changed the file (checked when the window gets the focus back).
+    fn check_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let now = doc::modified_time(&path);
+        if now.is_none() || now == self.mtime || self.dialog.is_some() {
+            return;
+        }
+        if self.modified {
+            self.dialog = Some(Dialog::Reload);
+        } else {
+            self.reload(&path, window, cx);
+            self.toast(
+                tr(
+                    "Another program changed the file – it was reloaded.",
+                    "Jiný program soubor změnil – byl znovu načten.",
+                ),
+                Tone::Success,
+            );
+        }
+        cx.notify();
+    }
+
+    /// Loads the file again, the cursor where it was.
+    fn reload(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let keep = self.editor.read(cx).cursor();
+        self.load(path, Some(self.enc), window, cx);
+        let text = self.text(cx);
+        let mut n = keep.min(text.len());
+        while !text.is_char_boundary(n) {
+            n -= 1;
+        }
+        self.select(n..n, cx);
+    }
+
+    /// The window is being closed: unsaved changes are asked about first; the size and place are remembered.
+    fn close_requested(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.modified && !self.allow_close {
+            if self.dialog.is_none() {
+                self.dialog = Some(Dialog::SaveChanges(Pending::Close));
             }
-            // Ctrl + mouse wheel zooms
-            let z = i.zoom_delta();
-            if z != 1.0 {
-                acts.push(Act::Zoom(if z > 1.0 { 1 } else { -1 }));
+            cx.notify();
+            return false;
+        }
+        match window.window_bounds() {
+            WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => {
+                self.s.maximized = true;
+                self.remember(b, window);
             }
+            WindowBounds::Windowed(b) => {
+                self.s.maximized = false;
+                self.remember(b, window);
+            }
+        }
+        // the window is closing: no place left to show a failure (the earlier changes were saved, or told)
+        let _ = self.s.save();
+        true
+    }
+
+    fn remember(&mut self, b: Bounds<Pixels>, window: &Window) {
+        self.s.width = f32::from(b.size.width);
+        self.s.height = f32::from(b.size.height);
+        self.s.position = Some((f32::from(b.origin.x), f32::from(b.origin.y)));
+        self.s.scale = window.scale_factor();
+    }
+
+    fn update_title(&mut self, window: &mut Window) {
+        let t = format!(
+            "{}{} - HeMiPad",
+            if self.modified { "*" } else { "" },
+            self.name()
+        );
+        if t != self.title {
+            window.set_window_title(&t);
+            self.title = t;
+        }
+    }
+
+    // ------------------------------------------------------------------ the parts of the window
+
+    /// A click that does `a`.
+    fn on(cx: &Context<Self>, a: Act) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        cx.listener(move |this: &mut Self, _: &ClickEvent, window, cx| {
+            this.act(vec![a.clone()], window, cx)
+        })
+    }
+
+    /// A menu item that does `a`.
+    fn pick(cx: &Context<Self>, a: Act) -> ui::OnPick {
+        let this = cx.weak_entity();
+        Rc::new(move |window, cx| {
+            let _ = this.update(cx, |app, cx| app.act(vec![a.clone()], window, cx));
+        })
+    }
+
+    /// The menus of the menu bar and the status bar, in the look of Windows 11, under the button that opened them.
+    fn show_menu(&mut self, which: usize, cx: &mut Context<Self>) {
+        use ui::MenuEntry as M;
+        let has_sel = !self.selection(cx).is_empty();
+        let pk = |a: Act| Self::pick(cx, a);
+        let zoom = || {
+            vec![
+                M::item(tr("Zoom in", "Přiblížit"), "Ctrl+Plus", pk(Act::Zoom(1))).glyph('\u{E8A3}'),
+                M::item(tr("Zoom out", "Oddálit"), "Ctrl+Minus", pk(Act::Zoom(-1))).glyph('\u{E71F}'),
+                M::item(tr("Restore default", "Obnovit výchozí"), "Ctrl+0", pk(Act::Zoom(0))),
+            ]
+        };
+        let items = match which {
+            0 => vec![
+                M::item(tr("New", "Nový"), "Ctrl+N", pk(Act::New)).glyph('\u{E8A5}'),
+                M::item(tr("New window", "Nové okno"), "Ctrl+Shift+N", pk(Act::NewWindow)).glyph('\u{E8A7}'),
+                M::item(tr("Open…", "Otevřít…"), "Ctrl+O", pk(Act::Open)).glyph('\u{E838}'),
+                M::item(tr("Save", "Uložit"), "Ctrl+S", pk(Act::Save)).glyph('\u{E74E}'),
+                M::item(tr("Save as…", "Uložit jako…"), "Ctrl+Shift+S", pk(Act::SaveAs)).glyph('\u{E792}'),
+                M::Line,
+                M::sub(
+                    tr("Print", "Tisk"),
+                    vec![
+                        M::item(tr("Print…", "Tisk…"), "Ctrl+P", pk(Act::Print)).glyph('\u{E749}'),
+                        M::item(tr("Page setup…", "Vzhled stránky…"), "", pk(Act::PageSetup)),
+                    ],
+                )
+                .glyph('\u{E749}'),
+                M::Line,
+                M::item(tr("Exit", "Konec"), "", pk(Act::Exit)),
+            ],
+            1 => vec![
+                M::item(tr("Undo", "Zpět"), "Ctrl+Z", pk(Act::Undo)).glyph('\u{E7A7}'),
+                M::item(tr("Redo", "Znovu"), "Ctrl+Y", pk(Act::Redo)).glyph('\u{E7A6}'),
+                M::Line,
+                M::item(tr("Cut", "Vyjmout"), "Ctrl+X", pk(Act::Cut)).glyph('\u{E8C6}').enabled(has_sel),
+                M::item(tr("Copy", "Kopírovat"), "Ctrl+C", pk(Act::Copy)).glyph('\u{E8C8}').enabled(has_sel),
+                M::item(tr("Paste", "Vložit"), "Ctrl+V", pk(Act::Paste)).glyph('\u{E77F}'),
+                M::item(tr("Delete", "Odstranit"), "Del", pk(Act::Delete)).glyph('\u{E74D}'),
+                M::Line,
+                M::item(tr("Find…", "Najít…"), "Ctrl+F", pk(Act::Find(false))).glyph('\u{E721}'),
+                M::item(tr("Find next", "Najít další"), "F3", pk(Act::FindNext(true))),
+                M::item(tr("Find previous", "Najít předchozí"), "Shift+F3", pk(Act::FindNext(false))),
+                M::item(tr("Replace…", "Nahradit…"), "Ctrl+H", pk(Act::Find(true))).glyph('\u{E8AB}'),
+                M::item(tr("Go to…", "Přejít na…"), "Ctrl+G", pk(Act::GoTo)),
+                M::Line,
+                M::item(tr("Select all", "Vybrat vše"), "Ctrl+A", pk(Act::SelectAll)).glyph('\u{E8B3}'),
+                M::item(tr("Time/Date", "Čas a datum"), "F5", pk(Act::TimeDate)).glyph('\u{E787}'),
+            ],
+            2 => vec![
+                M::sub(tr("Zoom", "Lupa"), zoom()).glyph('\u{E71E}'),
+                M::item(tr("Word wrap", "Zalamování řádků"), "Alt+Z", pk(Act::WordWrap)).checked(self.s.word_wrap),
+                M::item(tr("Status bar", "Stavový řádek"), "", pk(Act::StatusBar)).checked(self.s.status_bar),
+                M::item(tr("Line numbers", "Čísla řádků"), "Ctrl+L", pk(Act::LineNumbers)).checked(self.s.line_numbers),
+                M::item(tr("Colors (JSON, YAML, XML…)", "Barvy (JSON, YAML, XML…)"), "", pk(Act::Syntax)).checked(self.s.syntax),
+                M::item(tr("Spell check", "Kontrola pravopisu"), "F7", pk(Act::Spelling)).checked(self.s.spelling),
+            ],
+            3 => Encoding::ALL
+                .iter()
+                .map(|e| M::item(e.label(), "", pk(Act::Encoding(*e))).checked(*e == self.enc))
+                .collect(),
+            4 => Eol::ALL
+                .iter()
+                .map(|e| M::item(e.label(), "", pk(Act::Eol(*e))).checked(*e == self.eol))
+                .collect(),
+            _ => zoom(),
+        };
+        let b = self.anchors[which].get();
+        self.menu = Some(if which >= 3 {
+            ui::PopupMenu::new(point(b.origin.x, b.origin.y), items).upwards()
+        } else {
+            ui::PopupMenu::new(point(b.origin.x, b.origin.y + b.size.height + px(4.0)), items)
         });
     }
 
-    fn menu_bar(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
+    /// The menu of a right click in the text: the suggestions for a misspelled word, then the edit commands.
+    fn show_context_menu(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        use ui::MenuEntry as M;
+        let (offset, _) = self.editor.read(cx).index_for_mouse_position(at);
+        let sel = self.selection(cx);
+        // a click beside the selection moves the cursor there
+        if !(sel.start <= offset && offset <= sel.end && !sel.is_empty()) {
+            self.select(offset..offset, cx);
+        }
+        let has_sel = !self.selection(cx).is_empty();
+        let pk = |a: Act| Self::pick(cx, a);
+        let mut items = Vec::new();
+        let wrong = self
+            .spell_attached
+            .then(|| self.spell.borrow().shown())
+            .flatten()
+            .and_then(|w| w.iter().find(|r| r.start <= offset && offset <= r.end).cloned());
+        if let Some(r) = wrong {
+            let word = self.editor.read(cx).text().slice(r.clone()).to_string();
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| DIRTY.store(true, Ordering::Relaxed));
+            let guesses = checker::guesses(&self.spell, &wake, &word);
+            if guesses.is_empty() {
+                items.push(M::item(tr("No suggestions", "Žádné návrhy"), "", Rc::new(|_, _| {})).enabled(false));
+            }
+            for g in guesses.into_iter().take(8) {
+                items.push(M::item(g.clone(), "", pk(Act::SpellReplace(r.clone(), g))).bold());
+            }
+            items.push(M::Line);
+            items.push(M::item(tr("Add to dictionary", "Přidat do slovníku"), "", pk(Act::SpellAdd(word.clone()))).glyph('\u{E82D}'));
+            items.push(M::item(tr("Ignore", "Ignorovat"), "", pk(Act::SpellIgnore(word))));
+            items.push(M::Line);
+        }
+        items.extend([
+            M::item(tr("Undo", "Zpět"), "Ctrl+Z", pk(Act::Undo)).glyph('\u{E7A7}'),
+            M::Line,
+            M::item(tr("Cut", "Vyjmout"), "Ctrl+X", pk(Act::Cut)).glyph('\u{E8C6}').enabled(has_sel),
+            M::item(tr("Copy", "Kopírovat"), "Ctrl+C", pk(Act::Copy)).glyph('\u{E8C8}').enabled(has_sel),
+            M::item(tr("Paste", "Vložit"), "Ctrl+V", pk(Act::Paste)).glyph('\u{E77F}'),
+            M::item(tr("Delete", "Odstranit"), "Del", pk(Act::Delete)).glyph('\u{E74D}').enabled(has_sel),
+            M::Line,
+            M::item(tr("Select all", "Vybrat vše"), "Ctrl+A", pk(Act::SelectAll)).glyph('\u{E8B3}'),
+        ]);
+        self.menu = Some(ui::PopupMenu::new(at, items));
+        cx.notify();
+    }
+
+    /// A button of the menu bar or the status bar; where it is, is kept for its menu.
+    fn menu_button(&self, which: usize, label: String, size: f32, tip: Option<&str>, cx: &Context<Self>) -> Stateful<Div> {
         let p = self.p;
-        let has_sel = !self.selection.is_empty();
-        egui::MenuBar::new().ui(ui, |ui| {
-            ui.spacing_mut().button_padding = vec2(10.0, 4.0);
-            ui.menu_button(tr("File", "Soubor"), |ui| {
-                ui.set_min_width(260.0);
-                item(ui, tr("New", "Nový"), "Ctrl+N", Act::New, acts);
-                item(
-                    ui,
-                    tr("New window", "Nové okno"),
-                    "Ctrl+Shift+N",
-                    Act::NewWindow,
-                    acts,
-                );
-                item(ui, tr("Open…", "Otevřít…"), "Ctrl+O", Act::Open, acts);
-                item(ui, tr("Save", "Uložit"), "Ctrl+S", Act::Save, acts);
-                item(
-                    ui,
-                    tr("Save as…", "Uložit jako…"),
-                    "Ctrl+Shift+S",
-                    Act::SaveAs,
-                    acts,
-                );
-                ui.separator();
-                ui.menu_button((blank(), tr("Print", "Tisk")), |ui| {
-                    ui.set_min_width(220.0);
-                    item(ui, tr("Print…", "Tisk…"), "Ctrl+P", Act::Print, acts);
-                    item(
-                        ui,
-                        tr("Page setup…", "Vzhled stránky…"),
-                        "",
-                        Act::PageSetup,
-                        acts,
-                    );
-                });
-                ui.separator();
-                item(ui, tr("Exit", "Konec"), "", Act::Exit, acts);
-            });
-            ui.menu_button(tr("Edit", "Úpravy"), |ui| {
-                ui.set_min_width(260.0);
-                item(ui, tr("Undo", "Zpět"), "Ctrl+Z", Act::Undo, acts);
-                item(ui, tr("Redo", "Znovu"), "Ctrl+Y", Act::Redo, acts);
-                ui.separator();
-                item_if(ui, has_sel, tr("Cut", "Vyjmout"), "Ctrl+X", Act::Cut, acts);
-                item_if(
-                    ui,
-                    has_sel,
-                    tr("Copy", "Kopírovat"),
-                    "Ctrl+C",
-                    Act::Copy,
-                    acts,
-                );
-                item(ui, tr("Paste", "Vložit"), "Ctrl+V", Act::Paste, acts);
-                item(ui, tr("Delete", "Odstranit"), "Del", Act::Delete, acts);
-                ui.separator();
-                item(ui, tr("Find…", "Najít…"), "Ctrl+F", Act::Find(false), acts);
-                item(
-                    ui,
-                    tr("Find next", "Najít další"),
-                    "F3",
-                    Act::FindNext(true),
-                    acts,
-                );
-                item(
-                    ui,
-                    tr("Find previous", "Najít předchozí"),
-                    "Shift+F3",
-                    Act::FindNext(false),
-                    acts,
-                );
-                item(
-                    ui,
-                    tr("Replace…", "Nahradit…"),
-                    "Ctrl+H",
-                    Act::Find(true),
-                    acts,
-                );
-                item(ui, tr("Go to…", "Přejít na…"), "Ctrl+G", Act::GoTo, acts);
-                ui.separator();
-                item(
-                    ui,
-                    tr("Select all", "Vybrat vše"),
-                    "Ctrl+A",
-                    Act::SelectAll,
-                    acts,
-                );
-                item(
-                    ui,
-                    tr("Time/Date", "Čas a datum"),
-                    "F5",
-                    Act::TimeDate,
-                    acts,
-                );
-            });
-            // what is switched often
-            ui.menu_button(tr("View", "Zobrazení"), |ui| {
-                ui.set_min_width(280.0);
-                ui.menu_button((blank(), tr("Zoom", "Lupa")), |ui| {
-                    ui.set_min_width(240.0);
-                    item(
-                        ui,
-                        tr("Zoom in", "Přiblížit"),
-                        "Ctrl+Plus",
-                        Act::Zoom(1),
-                        acts,
-                    );
-                    item(
-                        ui,
-                        tr("Zoom out", "Oddálit"),
-                        "Ctrl+Minus",
-                        Act::Zoom(-1),
-                        acts,
-                    );
-                    item(
-                        ui,
-                        tr("Restore default", "Obnovit výchozí"),
-                        "Ctrl+0",
-                        Act::Zoom(0),
-                        acts,
-                    );
-                });
-                if check_item(
-                    ui,
-                    &p,
-                    self.s.word_wrap,
-                    tr("Word wrap", "Zalamování řádků"),
-                    "Alt+Z",
-                ) {
-                    acts.push(Act::WordWrap);
-                }
-                if check_item(
-                    ui,
-                    &p,
-                    self.s.status_bar,
-                    tr("Status bar", "Stavový řádek"),
-                    "",
-                ) {
-                    acts.push(Act::StatusBar);
-                }
-                if check_item(
-                    ui,
-                    &p,
-                    self.s.line_numbers,
-                    tr("Line numbers", "Čísla řádků"),
-                    "Ctrl+L",
-                ) {
-                    acts.push(Act::LineNumbers);
-                }
-                if check_item(
-                    ui,
-                    &p,
-                    self.s.syntax,
-                    tr("Colors (JSON, YAML, XML…)", "Barvy (JSON, YAML, XML…)"),
-                    "",
-                ) {
-                    acts.push(Act::Syntax);
-                }
-                // the languages are known only while the checker runs (it is started only when needed)
-                let tip = match &self.spell {
-                    Some(sp) => format!(
-                        "{}: {}",
-                        tr("Dictionaries of Windows", "Slovníky Windows"),
-                        sp.langs.join(", ")
-                    ),
-                    None if self.spell_failed => tr(
-                        "Windows has no spell checking dictionary for Czech or English.",
-                        "Windows nemá slovník kontroly pravopisu pro češtinu ani angličtinu.",
-                    )
-                    .to_string(),
-                    None => tr(
-                        "Czech and English, with the dictionaries of Windows.",
-                        "Čeština a angličtina, se slovníky Windows.",
-                    )
-                    .to_string(),
-                };
-                let resp = ui.add(
-                    egui::Button::new((
-                        RichText::new(CHECK.to_string())
-                            .font(theme::icon(12.0))
-                            .color(if self.s.spelling {
-                                p.text
-                            } else {
-                                Color32::TRANSPARENT
-                            }),
-                        tr("Spell check", "Kontrola pravopisu"),
-                    ))
-                    .shortcut_text(RichText::new("F7").size(12.0)),
-                );
-                if resp.on_hover_text(tip).clicked() {
-                    acts.push(Act::Spelling);
-                }
-            });
-            // what is set once – appearance, language, File Explorer, About – under the gear on the right,
-            // as the settings of Windows 11 apps
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                // the settings open in the whole window (as in HeMi Launcher)
-                if Btn::new("")
+        let anchor = self.anchors[which].clone();
+        div()
+            .id(("menu", which))
+            .relative()
+            .flex_none()
+            .h(px(if size < 13.0 { 24.0 } else { 30.0 }))
+            .px(px(if size < 13.0 { 8.0 } else { 10.0 }))
+            .flex()
+            .items_center()
+            .rounded(px(ui::CONTROL_RADIUS - 2.0))
+            .hover(move |s| s.bg(p.subtle_hover))
+            .active(move |s| s.bg(p.subtle_pressed))
+            .child(
+                canvas(move |b, _, _| anchor.set(b), |_, _, _, _| {})
+                    .absolute()
+                    .inset_0(),
+            )
+            .child(text(label, size, if size < 13.0 { p.text2 } else { p.text }).whitespace_nowrap())
+            .when_some(tip.map(|t| SharedString::from(t.to_string())), |d, t| {
+                d.tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(t.clone()).build(window, cx)
+                })
+            })
+            .on_click(Self::on(cx, Act::Menu(which)))
+    }
+
+    fn menu_bar(&self, cx: &Context<Self>) -> Div {
+        let p = self.p;
+        div()
+            .w_full()
+            .flex_none()
+            .h(px(40.0))
+            .px(px(6.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .child(self.menu_button(0, tr("File", "Soubor").into(), 14.0, None, cx))
+            .child(self.menu_button(1, tr("Edit", "Úpravy").into(), 14.0, None, cx))
+            .child(self.menu_button(2, tr("View", "Zobrazení").into(), 14.0, None, cx))
+            .child(div().flex_1())
+            .child(
+                Btn::new("settings", "")
                     .icon(glyph::SETTINGS)
                     .subtle()
-                    .show(ui, &p)
-                    .clicked()
-                {
-                    acts.push(Act::About(true));
-                }
-            });
-        });
+                    .tip(tr("Settings", "Nastavení"))
+                    .render(&p, Self::on(cx, Act::About(true))),
+            )
     }
 
-    fn find_bar(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
-        let p = self.p;
-        let Some(f) = &mut self.find else { return };
-        let field = |ui: &mut egui::Ui, text: &mut String, hint: &str, id: Id| {
-            ui.add(
-                egui::TextEdit::singleline(text)
-                    .id(id)
-                    .hint_text(hint)
-                    .desired_width(260.0)
-                    .margin(Margin::symmetric(8, 6)),
+    /// A text field with the menu of Windows 11 on a right click.
+    fn field_input(&self, state: &Entity<InputState>, cx: &Context<Self>) -> Div {
+        let st = state.clone();
+        div()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                    st.update(cx, |s, cx| s.focus(window, cx));
+                    this.menu = Some(ui::field_menu(e.position, &st, cx));
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
             )
+            .child(Input::new(state).cleanable(false))
+    }
+
+    fn find_bar(&self, cx: &Context<Self>) -> Div {
+        let p = self.p;
+        let field = |state: &Entity<InputState>| self.field_input(state, cx).w(px(260.0)).flex_none();
+        let tip = if self.show_replace {
+            tr("Hide replace", "Skrýt nahrazení")
+        } else {
+            tr("Replace", "Nahradit")
         };
-        ui.horizontal(|ui| {
-            ui.set_min_height(34.0);
-            let tip = if f.show_replace {
-                tr("Hide replace", "Skrýt nahrazení")
-            } else {
-                tr("Replace", "Nahradit")
-            };
-            if Btn::new("")
-                .icon(if f.show_replace {
-                    glyph::CHEVRON_DOWN
-                } else {
-                    glyph::CHEVRON_RIGHT
-                })
-                .subtle()
-                .tip(tip)
-                .show(ui, &p)
-                .clicked()
-            {
-                f.show_replace = !f.show_replace;
-            }
-            let r = field(ui, &mut f.query, tr("Find", "Najít"), find_field_id());
-            if f.focus {
-                r.request_focus();
-                f.focus = false;
-            }
-            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                acts.push(Act::FindNext(!ui.input(|i| i.modifiers.shift)));
-                r.request_focus();
-            }
-            if Btn::new("")
-                .icon(glyph::DOWN)
-                .subtle()
-                .tip(tr("Find next (F3)", "Najít další (F3)"))
-                .show(ui, &p)
-                .clicked()
-            {
-                acts.push(Act::FindNext(true));
-            }
-            if Btn::new("")
-                .icon(glyph::UP)
-                .subtle()
-                .tip(tr("Find previous (Shift+F3)", "Najít předchozí (Shift+F3)"))
-                .show(ui, &p)
-                .clicked()
-            {
-                acts.push(Act::FindNext(false));
-            }
-            ui.add_space(6.0);
-            ui.checkbox(
-                &mut self.s.match_case,
+        let top = row(36.0)
+            .child(
+                Btn::new("toggle-replace", "")
+                    .icon(if self.show_replace {
+                        glyph::CHEVRON_DOWN
+                    } else {
+                        glyph::CHEVRON_RIGHT
+                    })
+                    .subtle()
+                    .tip(tip)
+                    .render(&p, Self::on(cx, Act::ToggleReplace)),
+            )
+            .child(field(&self.find_field))
+            .child(
+                Btn::new("find-next", "")
+                    .icon(glyph::DOWN)
+                    .subtle()
+                    .tip(tr("Find next (F3)", "Najít další (F3)"))
+                    .render(&p, Self::on(cx, Act::FindNext(true))),
+            )
+            .child(
+                Btn::new("find-prev", "")
+                    .icon(glyph::UP)
+                    .subtle()
+                    .tip(tr("Find previous (Shift+F3)", "Najít předchozí (Shift+F3)"))
+                    .render(&p, Self::on(cx, Act::FindNext(false))),
+            )
+            .child(div().w(px(6.0)))
+            .child(ui::checkbox(
+                "match-case",
+                &p,
+                self.s.match_case,
                 tr("Match case", "Rozlišovat malá a velká písmena"),
-            );
-            ui.checkbox(&mut self.s.wrap_around, tr("Wrap around", "Hledat dokola"));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if Btn::new("")
+                Self::on(cx, Act::MatchCase),
+            ))
+            .child(ui::checkbox(
+                "wrap-around",
+                &p,
+                self.s.wrap_around,
+                tr("Wrap around", "Hledat dokola"),
+                Self::on(cx, Act::WrapAround),
+            ))
+            .child(div().flex_1())
+            .child(
+                Btn::new("close-find", "")
                     .icon(glyph::CLOSE)
                     .subtle()
                     .tip(tr("Close (Esc)", "Zavřít (Esc)"))
-                    .show(ui, &p)
-                    .clicked()
-                {
-                    acts.push(Act::CloseFind);
-                }
-            });
-        });
-        if f.show_replace {
-            ui.horizontal(|ui| {
-                ui.set_min_height(34.0);
-                ui.add_space(40.0);
-                let r = field(
-                    ui,
-                    &mut f.replace,
-                    tr("Replace with", "Nahradit čím"),
-                    Id::unique("hemipad-replace"),
-                );
-                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                    acts.push(Act::ReplaceOne);
-                    r.request_focus();
-                }
-                if Btn::new(tr("Replace", "Nahradit")).show(ui, &p).clicked() {
-                    acts.push(Act::ReplaceOne);
-                }
-                if Btn::new(tr("Replace all", "Nahradit vše"))
-                    .show(ui, &p)
-                    .clicked()
-                {
-                    acts.push(Act::ReplaceAll);
-                }
-            });
+                    .render(&p, Self::on(cx, Act::CloseFind)),
+            );
+        let mut bar = div()
+            .w_full()
+            .flex_none()
+            .px(px(8.0))
+            .pb(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(top);
+        if self.show_replace {
+            bar = bar.child(
+                row(36.0)
+                    .child(div().w(px(32.0)).flex_none())
+                    .child(field(&self.replace_field))
+                    .child(Btn::new("replace-one", tr("Replace", "Nahradit")).render(&p, Self::on(cx, Act::ReplaceOne)))
+                    .child(
+                        Btn::new("replace-all", tr("Replace all", "Nahradit vše"))
+                            .render(&p, Self::on(cx, Act::ReplaceAll)),
+                    ),
+            );
         }
+        bar
     }
 
-    fn status_bar(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
+    fn status_bar(&self, cx: &Context<Self>) -> Div {
         let p = self.p;
-        // line and column of the cursor, computed again only when they change
-        let cur = self.selection.end;
-        if self.stats.key != (self.rev, cur) {
-            let b = byte_at(&self.text, cur);
-            let before = &self.text[..b];
-            let line_start = before.rfind('\n').map_or(0, |i| i + 1);
-            self.stats = Stats {
-                key: (self.rev, cur),
-                line: before.bytes().filter(|&c| c == b'\n').count() + 1,
-                col: before[line_start..].chars().count() + 1,
-                chars: if self.stats.key.0 == self.rev {
-                    self.stats.chars
-                } else {
-                    self.text.chars().count()
-                },
-            };
-        }
-        let small = |t: String| RichText::new(t).size(12.0).color(p.text2);
-        ui.horizontal(|ui| {
-            ui.set_min_height(26.0);
-            ui.spacing_mut().button_padding = vec2(8.0, 2.0);
-            ui.spacing_mut().interact_size.y = 24.0;
-            // the menu buttons of the status bar are flat, a fill only under the mouse
-            let w = &mut ui.visuals_mut().widgets;
-            w.inactive.weak_bg_fill = Color32::TRANSPARENT;
-            w.inactive.bg_stroke = Stroke::NONE;
-            ui.label(small(
+        let state = self.editor.read(cx);
+        let rope = state.text();
+        let cursor = state.cursor().min(rope.len());
+        let sel = state.selected_range();
+        let at = rope.offset_to_point(cursor);
+        let line_start = rope.line_start_offset(at.row);
+        let col = rope.slice(line_start.min(cursor)..cursor).len_chars() + 1;
+        let small = |t: String| text(t, 12.0, p.text2).whitespace_nowrap();
+        let sep = || div().flex_none().w(px(1.0)).h(px(14.0)).mx(px(4.0)).bg(p.text3.alpha(0x60));
+        let n = group_digits(self.chars);
+        let chars = if sel.is_empty() {
+            tr(
+                plural(self.chars, "{n} character", "{n} characters", "{n} characters"),
+                plural(self.chars, "{n} znak", "{n} znaky", "{n} znaků"),
+            )
+            .replace("{n}", &n)
+        } else {
+            let s = rope.slice(sel.start.min(rope.len())..sel.end.min(rope.len())).len_chars();
+            tr(
+                plural(self.chars, "{s} of {n} character", "{s} of {n} characters", "{s} of {n} characters"),
+                plural(self.chars, "{s} z {n} znaku", "{s} z {n} znaků", "{s} z {n} znaků"),
+            )
+            .replace("{s}", &group_digits(s))
+            .replace("{n}", &n)
+        };
+        let wrong = self
+            .spell_attached
+            .then(|| self.spell.borrow().wrong_count(self.hash))
+            .flatten()
+            .filter(|&w| w > 0);
+        div()
+            .w_full()
+            .flex_none()
+            .h(px(28.0))
+            .pl(px(14.0))
+            .pr(px(8.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .child(small(
                 tr("Ln {l}, Col {c}", "Ř {l}, Sl {c}")
-                    .replace("{l}", &self.stats.line.to_string())
-                    .replace("{c}", &self.stats.col.to_string()),
-            ));
-            sep(ui, &p);
-            let n = group_digits(self.stats.chars);
-            let chars = if self.selection.is_empty() {
-                tr(
-                    plural(
-                        self.stats.chars,
-                        "{n} character",
-                        "{n} characters",
-                        "{n} characters",
-                    ),
-                    plural(self.stats.chars, "{n} znak", "{n} znaky", "{n} znaků"),
-                )
-                .replace("{n}", &n)
-            } else {
-                tr(
-                    plural(
-                        self.stats.chars,
-                        "{s} of {n} character",
-                        "{s} of {n} characters",
-                        "{s} of {n} characters",
-                    ),
-                    plural(
-                        self.stats.chars,
-                        "{s} z {n} znaku",
-                        "{s} z {n} znaků",
-                        "{s} z {n} znaků",
-                    ),
-                )
-                .replace("{s}", &group_digits(self.selection.len()))
-                .replace("{n}", &n)
-            };
-            ui.label(small(chars));
-            if self.spell_on() && self.wrong_rev == self.rev && !self.wrong.is_empty() {
-                sep(ui, &p);
-                ui.label(
-                    RichText::new(
+                    .replace("{l}", &(at.row + 1).to_string())
+                    .replace("{c}", &col.to_string()),
+            ))
+            .child(sep())
+            .child(small(chars))
+            .when_some(wrong, |d, w| {
+                d.child(sep()).child(
+                    text(
                         tr(
                             "{n} misspelled",
-                            plural(self.wrong.len(), "{n} chyba", "{n} chyby", "{n} chyb"),
+                            plural(w, "{n} chyba", "{n} chyby", "{n} chyb"),
                         )
-                        .replace("{n}", &self.wrong.len().to_string()),
+                        .replace("{n}", &w.to_string()),
+                        12.0,
+                        p.critical,
                     )
-                    .size(12.0)
-                    .color(p.critical),
-                );
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(6.0);
-                ui.menu_button(small(self.enc.label().to_string()), |ui| {
-                    ui.set_min_width(180.0);
-                    ui.label(
-                        RichText::new(tr("Save with encoding", "Uložit v kódování"))
-                            .size(12.0)
-                            .color(p.text2),
-                    );
-                    for e in Encoding::ALL {
-                        if check_item(ui, &p, self.enc == e, e.label(), "") {
-                            acts.push(Act::Encoding(e));
-                        }
-                    }
-                })
-                .response
-                .on_hover_text(tr("Encoding", "Kódování"));
-                sep(ui, &p);
-                ui.menu_button(small(self.eol.label().to_string()), |ui| {
-                    ui.set_min_width(180.0);
-                    for e in Eol::ALL {
-                        if check_item(ui, &p, self.eol == e, e.label(), "") {
-                            acts.push(Act::Eol(e));
-                        }
-                    }
-                })
-                .response
-                .on_hover_text(tr("Line endings", "Konce řádků"));
-                sep(ui, &p);
-                ui.menu_button(
-                    small(format!("{} %", (self.s.zoom * 100.0).round())),
-                    |ui| {
-                        ui.set_min_width(200.0);
-                        item(
-                            ui,
-                            tr("Zoom in", "Přiblížit"),
-                            "Ctrl+Plus",
-                            Act::Zoom(1),
-                            acts,
-                        );
-                        item(
-                            ui,
-                            tr("Zoom out", "Oddálit"),
-                            "Ctrl+Minus",
-                            Act::Zoom(-1),
-                            acts,
-                        );
-                        item(
-                            ui,
-                            tr("Restore default", "Obnovit výchozí"),
-                            "Ctrl+0",
-                            Act::Zoom(0),
-                            acts,
-                        );
-                    },
+                    .whitespace_nowrap(),
                 )
-                .response
-                .on_hover_text(tr("Zoom", "Lupa"));
-                sep(ui, &p);
-                // the type of the file comes from its name (.json, .yaml…); shown, not chosen
-                ui.add_space(8.0);
-                ui.label(small(self.lang.label().to_string()));
-            });
-        });
-    }
-
-    fn editor(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
-        let p = self.p;
-        let ctx = ui.ctx().clone();
-        let px = self.font_px();
-        let font = theme::editor(px);
-        let wrap = self.s.word_wrap;
-        let lang = if self.s.syntax {
-            self.lang
-        } else {
-            Lang::Plain
-        };
-        let colors = Colors::new(p.light, p.text, p.text2);
-
-        let full = ui.available_rect_before_wrap();
-        let gutter_w = if self.s.line_numbers {
-            let digits = self.lines.to_string().len().max(2) as f32;
-            let w = ctx.fonts_mut(|f| f.glyph_width(&font, '0'));
-            (digits * w + 22.0).round()
-        } else {
-            0.0
-        };
-        let gutter = Rect::from_min_max(full.min, pos2(full.min.x + gutter_w, full.max.y));
-        let area = Rect::from_min_max(pos2(full.min.x + gutter_w, full.min.y), full.max);
-        // the text sits on a card, as the settings of HeMiDock
-        ui.painter().rect_filled(full, CARD_RADIUS, p.card);
-        if gutter_w > 0.0 {
-            let r = CARD_RADIUS;
-            ui.painter().rect_filled(
-                gutter,
-                CornerRadius {
-                    nw: r,
-                    sw: r,
-                    ne: 0,
-                    se: 0,
-                },
-                if p.light {
-                    p.bg
-                } else {
-                    p.dialog_foot.gamma_multiply(0.5)
-                },
-            );
-        }
-        ui.painter().rect_stroke(
-            full,
-            CARD_RADIUS,
-            Stroke::new(1.0, p.card_stroke),
-            egui::StrokeKind::Inside,
-        );
-
-        let cache = &mut self.galley;
-        let key_extra = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            (wrap, px.to_bits(), lang, p.light, self.font_gen).hash(&mut h);
-            h.finish()
-        };
-        let mut layouter = |ui: &egui::Ui, buf: &dyn TextBuffer, wrap_width: f32| -> Arc<Galley> {
-            let text = buf.as_str();
-            let width = if wrap { wrap_width } else { f32::INFINITY };
-            let key =
-                hash(text) ^ key_extra.rotate_left(17) ^ (width.to_bits() as u64).rotate_left(41);
-            if let Some((k, g)) = cache.as_ref()
-                && *k == key
-            {
-                return g.clone();
-            }
-            let job = syntax::layout_job(text, lang, font.clone(), &colors, width);
-            let g = ui.fonts_mut(|f| f.layout_job(job));
-            *cache = Some((key, g.clone()));
-            g
-        };
-
-        let mut child = ui.new_child(UiBuilder::new().max_rect(area));
-        let scroll_to = std::mem::take(&mut self.scroll_to_cursor);
-        let out = egui::ScrollArea::new([!wrap, true])
-            .id_salt("hemipad-scroll")
-            .auto_shrink([false, false])
-            .show(&mut child, |ui| {
-                // a bit lower than the visible area, so an empty or short text has no scroll bar
-                let size = ui.available_size() - vec2(0.0, 2.0);
-                let out = egui::TextEdit::multiline(&mut self.text)
-                    .id(editor_id())
-                    .font(font.clone())
-                    .frame(egui::Frame::new().inner_margin(Margin {
-                        left: 10,
-                        right: 10,
-                        top: 8,
-                        bottom: 8,
-                    }))
-                    .desired_width(if wrap { size.x } else { f32::INFINITY })
-                    .min_size(size)
-                    .lock_focus(true)
-                    .layouter(&mut layouter)
-                    .show(ui);
-                if scroll_to && let Some(c) = out.state.cursor.char_range() {
-                    let r = out
-                        .galley
-                        .pos_from_cursor(c.primary)
-                        .translate(out.galley_pos.to_vec2());
-                    ui.scroll_to_rect(r.expand2(vec2(40.0, 0.0)), Some(Align::Center));
-                }
-                out
             })
-            .inner;
-
-        let resp = &out.response.response;
-        if resp.changed() {
-            self.changed();
-        }
-        if let Some(c) = out.cursor_range.or_else(|| out.state.cursor.char_range()) {
-            self.selection = chars_of(c);
-        }
-        let focused = resp.has_focus();
-        if focused {
-            self.highlight = None;
-        }
-        let galley = out.galley.clone();
-        let origin = out.galley_pos;
-
-        // line numbers, squiggles under wrong words, the found text while the find bar has the focus
-        let painter = ui.painter_at(area);
-        let gpainter = ui.painter_at(gutter);
-        let cur_line = self.stats.line;
-        let show_wrong = self.spell_on() && self.wrong_rev == self.rev && !self.wrong.is_empty();
-        let mut wi = 0;
-        let (mut line, mut new_line, mut ch) = (1usize, true, 0usize);
-        for row in &galley.rows {
-            let r = row.rect().translate(origin.to_vec2());
-            let n_incl = row.char_count_including_newline().0;
-            let n_excl = row.char_count_excluding_newline().0;
-            if r.top() > area.bottom() {
-                break;
-            }
-            if r.bottom() >= area.top() {
-                if gutter_w > 0.0 && new_line {
-                    let color = if line == cur_line { p.text2 } else { p.text3 };
-                    gpainter.text(
-                        pos2(gutter.right() - 12.0, r.top()),
-                        Align2::RIGHT_TOP,
-                        line.to_string(),
-                        font.clone(),
-                        color,
-                    );
-                }
-                if show_wrong {
-                    while wi < self.wrong.len() && self.wrong[wi].end <= ch {
-                        wi += 1;
-                    }
-                    let mut k = wi;
-                    while k < self.wrong.len() && self.wrong[k].start < ch + n_excl {
-                        let w = &self.wrong[k];
-                        let s = w.start.max(ch) - ch;
-                        let e = w.end.min(ch + n_excl) - ch;
-                        let x0 = r.left() + row.x_offset(egui::epaint::text::CharIndex(s));
-                        let x1 = r.left() + row.x_offset(egui::epaint::text::CharIndex(e));
-                        squiggle(&painter, x0, x1, r.bottom() - 1.5, p.critical);
-                        k += 1;
-                    }
-                }
-            }
-            ch += n_incl;
-            if row.ends_with_newline {
-                line += 1;
-                new_line = true;
-            } else {
-                new_line = false;
-            }
-        }
-        if !focused && let Some(h) = &self.highlight {
-            let a = galley
-                .pos_from_cursor(CCursor::new(h.start))
-                .translate(origin.to_vec2());
-            let b = galley
-                .pos_from_cursor(CCursor::new(h.end))
-                .translate(origin.to_vec2());
-            let rect = if (a.top() - b.top()).abs() < 1.0 {
-                Rect::from_min_max(a.min, pos2(b.min.x, a.max.y))
-            } else {
-                Rect::from_min_max(a.min, pos2(area.right(), a.max.y))
-            };
-            painter.rect_filled(rect, 2.0, p.accent.gamma_multiply(0.4));
-        }
-
-        // right click: the spelling suggestions and the edit commands
-        if resp.secondary_clicked() {
-            self.menu_word = None;
-            self.suggestions = None;
-            if let Some(pos) = resp.interact_pointer_pos() {
-                let c = galley.cursor_from_pos(pos - origin).index.0;
-                if show_wrong
-                    && let Some(w) = self
-                        .wrong
-                        .iter()
-                        .find(|w| w.start <= c && c <= w.end)
-                        .cloned()
-                {
-                    let b = char_range_to_bytes(&self.text, &w);
-                    let word = self.text[b].to_string();
-                    if self.ensure_spell(&ctx)
-                        && let Some(sp) = &self.spell
-                    {
-                        sp.suggest(word.clone());
-                        self.spell_used = Instant::now();
-                    }
-                    self.menu_word = Some((w.clone(), word));
-                }
-            }
-        }
-        let has_sel = !self.selection.is_empty();
-        resp.context_menu(|ui| {
-            ui.set_min_width(220.0);
-            if let Some((range, word)) = &self.menu_word {
-                match &self.suggestions {
-                    Some((w, list)) if w == word => {
-                        if list.is_empty() {
-                            ui.label(
-                                RichText::new(tr("No suggestions", "Žádné návrhy")).color(p.text2),
-                            );
-                        }
-                        for s in list {
-                            if ui
-                                .add(egui::Button::new((
-                                    blank(),
-                                    RichText::new(s).font(theme::semibold(14.0)),
-                                )))
-                                .clicked()
-                            {
-                                acts.push(Act::SpellReplace(range.clone(), s.clone()));
-                            }
-                        }
-                    }
-                    _ => {
-                        ui.label(RichText::new("…").color(p.text2));
-                    }
-                }
-                if ui
-                    .button((blank(), tr("Add to dictionary", "Přidat do slovníku")))
-                    .on_hover_text(tr(
-                        "Into the user dictionary of Windows, shared with other apps.",
-                        "Do uživatelského slovníku Windows, který sdílí i jiné aplikace.",
-                    ))
-                    .clicked()
-                {
-                    acts.push(Act::SpellAdd(word.clone()));
-                }
-                item(
-                    ui,
-                    tr("Ignore", "Ignorovat"),
-                    "",
-                    Act::SpellIgnore(word.clone()),
-                    acts,
-                );
-                ui.separator();
-            }
-            item(ui, tr("Undo", "Zpět"), "Ctrl+Z", Act::Undo, acts);
-            ui.separator();
-            item_if(ui, has_sel, tr("Cut", "Vyjmout"), "Ctrl+X", Act::Cut, acts);
-            item_if(
-                ui,
-                has_sel,
-                tr("Copy", "Kopírovat"),
-                "Ctrl+C",
-                Act::Copy,
-                acts,
-            );
-            item(ui, tr("Paste", "Vložit"), "Ctrl+V", Act::Paste, acts);
-            item_if(
-                ui,
-                has_sel,
-                tr("Delete", "Odstranit"),
-                "Del",
-                Act::Delete,
-                acts,
-            );
-            ui.separator();
-            item(
-                ui,
-                tr("Select all", "Vybrat vše"),
-                "Ctrl+A",
-                Act::SelectAll,
-                acts,
-            );
-        });
+            .child(div().flex_1())
+            // the type of the file comes from its name (.json, .yaml…); shown, not chosen
+            .child(small(self.lang.label().to_string()).px(px(8.0)))
+            .child(sep())
+            .child(self.menu_button(5, percent((self.s.zoom * 100.0).round() as i32), 12.0, Some(tr("Zoom", "Lupa")), cx))
+            .child(sep())
+            .child(self.menu_button(4, self.eol.label().to_string(), 12.0, Some(tr("Line endings", "Konce řádků")), cx))
+            .child(sep())
+            .child(self.menu_button(
+                3,
+                self.enc.label().to_string(),
+                12.0,
+                Some(tr("Encoding – it is used when saving", "Kódování – použije se při uložení")),
+                cx,
+            ))
     }
 
-    /// The title of the settings page with the way back to the text (as in HeMi Launcher).
-    fn settings_header(&self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
+    /// The text on a card, as the settings of HeMiDock.
+    fn editor_view(&self, cx: &Context<Self>) -> Div {
         let p = self.p;
-        ui.horizontal(|ui| {
-            ui.set_min_height(40.0);
-            if Btn::new("")
-                .icon(glyph::BACK)
-                .subtle()
-                .show(ui, &p)
-                .clicked()
-            {
-                acts.push(Act::About(false));
-            }
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(tr("Settings", "Nastavení"))
-                    .font(theme::display(28.0))
-                    .color(p.text),
-            );
-        });
-    }
-
-    /// The settings in the whole window (as in HeMi Launcher): theme, language, File Explorer, logging – and About at the end.
-    fn settings_page(&self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
-        let p = self.p;
-        ui.spacing_mut().item_spacing.y = 4.0;
-        let row = |ui: &mut egui::Ui, title: &str, add: &mut dyn FnMut(&mut egui::Ui)| {
-            card(ui, &p, |ui| {
-                row_layout(ui, 44.0, |ui| {
-                    ui.label(RichText::new(title).size(14.0).color(p.text));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| add(ui));
-                });
+        let face = self.s.font.face.clone();
+        let size = self.font_px();
+        let editor = Editor::new(&self.editor)
+            .appearance(false)
+            .bordered(false)
+            .gutter_style(
+                GutterStyle::default()
+                    .with_gap(px(14.0))
+                    .with_line_number_color(p.text3.into())
+                    .with_active_line_number_color(p.text2.into())
+                    .with_line_number_font_family(face.clone())
+                    .with_line_number_font_size(px(size)),
+            )
+            .font_family(face)
+            .text_size(px(size))
+            .line_height(relative(1.35))
+            .h_full()
+            // pasted text may bring "\r\n": the editor keeps only "\n"
+            .on_paste({
+                let state = self.editor.clone();
+                move |item, window, cx| match item.text() {
+                    Some(t) if t.contains('\r') => {
+                        let t = doc::normalize(&t);
+                        state.update(cx, |e, cx| e.insert(t, window, cx));
+                        true
+                    }
+                    _ => false,
+                }
             });
-        };
-        section(ui, &p, tr("Appearance", "Vzhled"));
-        row(ui, tr("Theme", "Motiv"), &mut |ui| {
-            let items = [
-                tr("Automatic", "Automaticky"),
-                tr("Light", "Světlý"),
-                tr("Dark", "Tmavý"),
-            ];
-            if let Some(i) = dropdown(ui, &p, self.s.theme as usize, &items, 220.0) {
-                acts.push(Act::Theme(i as u8));
-            }
-        });
+        div()
+            .flex_1()
+            .min_h_0()
+            .mx(px(10.0))
+            .mb(px(2.0))
+            .bg(p.card)
+            .border_1()
+            .border_color(p.card_stroke)
+            .rounded(px(ui::CARD_RADIUS))
+            .overflow_hidden()
+            .pl(px(if self.s.line_numbers { 4.0 } else { 10.0 }))
+            .pt(px(6.0))
+            // right click: the spelling suggestions and the edit commands
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this: &mut Self, e: &MouseDownEvent, window, cx| {
+                    this.focus_editor(window, cx);
+                    this.show_context_menu(e.position, cx);
+                }),
+            )
+            .child(editor)
+    }
+
+    /// The settings in the whole window: theme, language, File Explorer, logging – and About at the end.
+    fn settings_page(&self, cx: &Context<Self>) -> Div {
+        let p = self.p;
+        let on_off = (tr("On", "Zapnuto"), tr("Off", "Vypnuto"));
+        let mut page = div().w_full().flex().flex_col().gap(px(4.0));
+        page = page.child(section(&p, tr("Appearance", "Vzhled")));
         let langs = [
             i18n::Choice::Windows,
             i18n::Choice::English,
             i18n::Choice::Czech,
         ];
-        row(ui, tr("Language", "Jazyk"), &mut |ui| {
-            let items = [tr("Automatic", "Automaticky"), "English", "Čeština"];
-            let current = langs
-                .iter()
-                .position(|c| *c == self.s.language)
-                .unwrap_or(0);
-            if let Some(i) = dropdown(ui, &p, current, &items, 220.0) {
-                acts.push(Act::UiLang(langs[i]));
-            }
-        });
-        ui.add_space(14.0);
-        section(ui, &p, tr("File Explorer", "Průzkumník souborů"));
-        row(ui, tr("Context menu", "Kontextová nabídka"), &mut |ui| {
-            ui.label(
-                RichText::new(if self.shell_menu {
-                    tr("On", "Zapnuto")
-                } else {
-                    tr("Off", "Vypnuto")
-                })
-                .size(14.0)
-                .color(p.text),
-            );
-            if toggle(ui, &p, self.shell_menu).clicked() {
-                acts.push(Act::ShellMenu);
-            }
-        });
-        // Windows 11: the item is under "Show more options" – the full menu of Windows 10 offered instead
-        if self.win11 {
-            row(
-                ui,
-                tr(
-                    "Full menu (as in Windows 10)",
-                    "Celá nabídka (jako ve Windows 10)",
-                ),
-                &mut |ui| {
-                    ui.label(
-                        RichText::new(if self.classic_on {
-                            tr("On", "Zapnuto")
-                        } else {
-                            tr("Off", "Vypnuto")
-                        })
-                        .size(14.0)
-                        .color(p.text),
-                    );
-                    if toggle(ui, &p, self.classic_on)
-                    .on_hover_text(tr(
-                        "All items at once, without “Show more options” – also those of other apps. For your account; applies after the next sign-in.",
-                        "Všechny položky hned, bez „Zobrazit další možnosti“ – i ty z jiných aplikací. Pro tvůj účet; projeví se po dalším přihlášení.",
-                    ))
-                    .clicked()
-                {
-                    acts.push(Act::ToggleClassic);
-                }
-                },
-            );
-        }
-        ui.add_space(14.0);
-        section(ui, &p, tr("Troubleshooting", "Řešení problémů"));
-        row(ui, tr("Logging", "Logování"), &mut |ui| {
-            ui.label(
-                RichText::new(if self.s.logging {
-                    tr("On", "Zapnuto")
-                } else {
-                    tr("Off", "Vypnuto")
-                })
-                .size(14.0)
-                .color(p.text),
-            );
-            if toggle(ui, &p, self.s.logging).clicked() {
-                acts.push(Act::Logging);
-            }
-        });
-        let items = [
+        let looks: [(u8, &str, usize, [&str; 3]); 2] = [
             (
-                tr("Open log", "Otevřít log"),
-                tr(
-                    "one log a day – opened and saved files (paths only, never the text) and errors",
-                    "jeden log za den – otevřené a uložené soubory (jen cesty, nikdy text) a chyby",
-                ),
+                0,
+                tr("Theme", "Motiv"),
+                self.s.theme as usize,
+                [
+                    tr("Automatic", "Automaticky"),
+                    tr("Light", "Světlý"),
+                    tr("Dark", "Tmavý"),
+                ],
             ),
             (
-                tr("Open app folder", "Otevřít složku aplikace"),
-                r"%AppData%\HeMi\HeMiPad",
+                1,
+                tr("Language", "Jazyk"),
+                langs.iter().position(|c| *c == self.s.language).unwrap_or(0),
+                [tr("Automatic", "Automaticky"), "English", "Čeština"],
             ),
         ];
-        if let Some(i) = card(ui, &p, |ui| crate::widgets::button_row(ui, &p, &items)) {
-            acts.push(if i == 0 {
-                Act::OpenLog
-            } else {
-                Act::OpenSettingsFolder
+        for (which, label, current, items) in looks {
+            let open = self.dropdown == Some(which);
+            let choose = cx.listener(move |this: &mut Self, i: &usize, window, cx| {
+                let a = if which == 0 {
+                    Act::Theme(*i as u8)
+                } else {
+                    Act::UiLang(langs[*i])
+                };
+                this.act(vec![Act::Dropdown(None), a], window, cx);
             });
+            let close = cx.listener(|this: &mut Self, _: &MouseDownEvent, _, cx| {
+                this.dropdown = None;
+                cx.notify();
+            });
+            page = page.child(
+                card(&p).child(
+                    row(44.0)
+                        .child(ui::line(label.to_string(), 14.0, p.text).flex_1())
+                        .child(ui::dropdown(
+                            if which == 0 { "theme" } else { "language" },
+                            &p,
+                            current,
+                            &items,
+                            220.0,
+                            open,
+                            Self::on(cx, Act::Dropdown(if open { None } else { Some(which) })),
+                            close,
+                            move |i, window, cx| choose(&i, window, cx),
+                        )),
+                ),
+            );
         }
-        ui.add_space(14.0);
-        self.about_page(ui, acts);
-    }
-
-    /// The content of "About", as in HeMiDock: author, version, build date, the links.
-    fn about_page(&self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
-        let p = self.p;
-        section(ui, &p, tr("About", "O aplikaci"));
-        ui.spacing_mut().item_spacing.y = 4.0;
-        let value = |ui: &mut egui::Ui, label: &str, value: &str| {
-            card(ui, &p, |ui| {
-                row_layout(ui, 36.0, |ui| {
-                    ui.label(RichText::new(label).size(14.0).color(p.text));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(value).size(14.0).color(p.text2));
-                    });
-                });
-            });
-        };
-        value(ui, tr("Author", "Autor"), "Richard Hemala");
-        value(ui, tr("Version", "Verze"), env!("CARGO_PKG_VERSION"));
-        // the links side by side in one card (they wrap in the small window)
-        let mut links: Vec<(&str, Act)> = vec![
-            (tr("GitHub", "GitHub"), Act::OpenUrl(PROJECT)),
-            (tr("What’s new", "Co je nového"), Act::OpenUrl(RELEASES)),
-            (
-                tr("Report a problem", "Nahlásit problém"),
-                Act::OpenUrl(CONTACT),
+        page = page.child(div().h(px(10.0)));
+        page = page.child(section(&p, tr("File Explorer", "Průzkumník souborů")));
+        page = page.child(ui::toggle_row(
+            "menu",
+            &p,
+            tr("Context menu", "Kontextová nabídka"),
+            None,
+            self.shell_menu,
+            on_off,
+            Self::on(cx, Act::ShellMenu),
+        ));
+        // Windows 11: the item is under "Show more options" – the full menu of Windows 10 offered instead
+        if self.win11 {
+            page = page.child(ui::toggle_row(
+                "classic",
+                &p,
+                tr("Full menu (as in Windows 10)", "Celá nabídka (jako ve Windows 10)"),
+                Some(tr(
+                    "All items at once, without “Show more options” – also those of other apps. For your account; applies after the next sign-in.",
+                    "Všechny položky hned, bez „Zobrazit další možnosti“ – i ty z jiných aplikací. Pro tvůj účet; projeví se po dalším přihlášení.",
+                )),
+                self.classic_on,
+                on_off,
+                Self::on(cx, Act::ToggleClassic),
+            ));
+        }
+        page = page.child(div().h(px(10.0)));
+        page = page.child(section(&p, tr("Troubleshooting", "Řešení problémů")));
+        page = page.child(
+            card(&p).child(
+                row(44.0)
+                    .child(ui::two_lines(
+                        &p,
+                        tr("Logging", "Logování"),
+                        tr(
+                            "One log a day – opened and saved files (paths only, never the text) and errors",
+                            "Jeden log za den – otevřené a uložené soubory (jen cesty, nikdy text) a chyby",
+                        ),
+                    ))
+                    .child(text(
+                        if self.s.logging { on_off.0 } else { on_off.1 },
+                        14.0,
+                        p.text,
+                    ))
+                    .child(ui::toggle("logging", &p, self.s.logging, Self::on(cx, Act::Logging))),
             ),
-            (tr("Licenses", "Licence"), Act::Licences),
+        );
+        let files: Vec<(SharedString, SharedString, ui::OnClick)> = vec![
+            (
+                tr("Open log", "Otevřít log").into(),
+                r"Logs\log-<day>.txt".into(),
+                Box::new(Self::on(cx, Act::OpenLog)),
+            ),
+            (
+                tr("Open app folder", "Otevřít složku aplikace").into(),
+                r"%AppData%\HeMi\HeMiPad".into(),
+                Box::new(Self::on(cx, Act::OpenSettingsFolder)),
+            ),
+        ];
+        page = page.child(card(&p).child(ui::button_row(&p, files)));
+        page = page.child(div().h(px(10.0)));
+        page = page.child(section(&p, tr("About", "O aplikaci")));
+        for (label, value) in [
+            (tr("Author", "Autor"), "Richard Hemala"),
+            (tr("Version", "Verze"), env!("CARGO_PKG_VERSION")),
+        ] {
+            page = page.child(
+                card(&p).child(
+                    row(44.0)
+                        .child(ui::line(label.to_string(), 14.0, p.text).flex_1())
+                        .child(text(value, 14.0, p.text2)),
+                ),
+            );
+        }
+        // the links side by side in one card (they wrap when the window is narrow)
+        let mut links: Vec<(SharedString, SharedString, ui::OnClick)> = vec![
+            (
+                "GitHub".into(),
+                "github.com/Hemal1k/HeMiPad".into(),
+                Box::new(Self::on(cx, Act::OpenUrl(PROJECT))),
+            ),
+            (
+                tr("What’s new", "Co je nového").into(),
+                "github.com/Hemal1k/HeMiPad/releases".into(),
+                Box::new(Self::on(cx, Act::OpenUrl(RELEASES))),
+            ),
+            (
+                tr("Report a problem", "Nahlásit problém").into(),
+                "github.com/Hemal1k/HeMiPad/issues".into(),
+                Box::new(Self::on(cx, Act::OpenUrl(CONTACT))),
+            ),
+            (
+                tr("Licenses", "Licence").into(),
+                "".into(),
+                Box::new(Self::on(cx, Act::Licences)),
+            ),
         ];
         // HeMi Launcher on this PC: the updates are its job
         if crate::launcher::exe().is_some() {
-            // short – the window is small (the updates are what it is for)
-            links.insert(2, ("HeMi Launcher", Act::Launcher));
+            links.insert(
+                2,
+                (
+                    "HeMi Launcher".into(),
+                    tr("Updates", "Aktualizace").into(),
+                    Box::new(Self::on(cx, Act::Launcher)),
+                ),
+            );
         }
-        ui.add_space(6.0);
-        let items: Vec<(&str, &str)> = links.iter().map(|(t, _)| (*t, "")).collect();
-        if let Some(i) = card(ui, &p, |ui| crate::widgets::button_row(ui, &p, &items))
-            && let Some((_, act)) = links.into_iter().nth(i)
-        {
-            acts.push(act);
-        }
+        page = page.child(div().h(px(6.0)));
+        page = page.child(section(&p, tr("Links", "Odkazy")));
+        page.child(card(&p).child(ui::button_row(&p, links)))
     }
 
-    fn dialogs(&mut self, ctx: &egui::Context) {
-        let name = self.name();
-        let Some(d) = &mut self.dialog else { return };
+    /// The title of the settings page with the way back to the text.
+    fn settings_header(&self, cx: &Context<Self>) -> Div {
         let p = self.p;
-        let (title, text): (String, String) = match d {
+        div()
+            .w_full()
+            .flex_none()
+            .h(px(40.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .child(
+                Btn::new("back", "")
+                    .icon(glyph::BACK)
+                    .subtle()
+                    .render(&p, Self::on(cx, Act::About(false))),
+            )
+            .child(ui::title(tr("Settings", "Nastavení"), p.text))
+    }
+
+    fn dialog_view(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let d = self.dialog.as_ref()?;
+        let p = self.p;
+        let name = self.name();
+        let (title, body): (String, String) = match d {
             Dialog::SaveChanges(_) => (
                 "HeMiPad".into(),
                 tr("Do you want to save changes to {name}?", "Uložit změny do souboru {name}?").replace("{name}", &name),
@@ -2047,7 +1867,10 @@ impl HeMiPadApp {
                 )
                 .replace("{name}", &name),
             ),
-            Dialog::GoTo(_) => (tr("Go to line", "Přejít na řádek").into(), String::new()),
+            Dialog::GoTo => (
+                tr("Go to line", "Přejít na řádek").into(),
+                tr("Line number (1 – {n}):", "Číslo řádku (1 – {n}):").replace("{n}", &self.lines.to_string()),
+            ),
             Dialog::BigFile(_, size) => (
                 tr("A big file", "Velký soubor").into(),
                 tr(
@@ -2092,7 +1915,7 @@ impl HeMiPadApp {
                 tr("Reload", "Načíst znovu"),
                 tr("Keep my version", "Ponechat moji verzi"),
             ],
-            Dialog::GoTo(_) => vec![tr("Go to", "Přejít"), tr("Cancel", "Zrušit")],
+            Dialog::GoTo => vec![tr("Go to", "Přejít"), tr("Cancel", "Zrušit")],
             Dialog::BigFile(..) => vec![tr("Open", "Otevřít"), tr("Cancel", "Zrušit")],
             Dialog::Overwrite(..) => vec![tr("Overwrite", "Přepsat"), tr("Cancel", "Zrušit")],
             Dialog::Lossy(..) => vec![
@@ -2101,230 +1924,88 @@ impl HeMiPadApp {
                 tr("Cancel", "Zrušit"),
             ],
         };
-        let mut choice: Option<usize> = None;
-        let frame = egui::Frame::new()
-            .fill(p.dialog)
-            .stroke(Stroke::new(1.0, p.card_stroke))
-            .corner_radius(8)
-            .shadow(ctx.global_style().visuals.window_shadow);
-        let lines = self.lines;
-        let modal = egui::Modal::new(Id::unique("hemipad-dialog"))
-            .backdrop_color(p.smoke)
-            .frame(frame)
-            .show(ctx, |ui| {
-                let width = 440.0;
-                ui.set_width(width);
-                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                egui::Frame::new()
-                    .inner_margin(Margin {
-                        left: 24,
-                        right: 24,
-                        top: 22,
-                        bottom: 24,
-                    })
-                    .show(ui, |ui| {
-                        ui.set_width(width - 48.0);
-                        ui.label(
-                            RichText::new(&title)
-                                .font(theme::semibold(20.0))
-                                .color(p.text),
-                        );
-                        ui.add_space(12.0);
-                        if let Dialog::GoTo(n) = d {
-                            ui.label(
-                                RichText::new(
-                                    tr("Line number (1 – {n}):", "Číslo řádku (1 – {n}):")
-                                        .replace("{n}", &lines.to_string()),
-                                )
-                                .color(p.text),
-                            );
-                            ui.add_space(6.0);
-                            let r = ui.add(
-                                egui::TextEdit::singleline(n)
-                                    .desired_width(width - 48.0)
-                                    .margin(Margin::symmetric(8, 6)),
-                            );
-                            r.request_focus();
-                            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                                choice = Some(0);
-                            }
-                        } else {
-                            ui.add(
-                                egui::Label::new(RichText::new(&text).size(14.0).color(p.text))
-                                    .wrap(),
-                            );
-                        }
-                    });
-                egui::Frame::new()
-                    .fill(p.dialog_foot)
-                    .corner_radius(CornerRadius {
-                        nw: 0,
-                        ne: 0,
-                        sw: 8,
-                        se: 8,
-                    })
-                    .inner_margin(Margin::same(24))
-                    .show(ui, |ui| {
-                        ui.set_width(width - 48.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            let w = (width - 48.0 - 8.0 * (buttons.len() - 1) as f32)
-                                / buttons.len() as f32;
-                            for (i, b) in buttons.iter().enumerate() {
-                                let btn = Btn::new(b).width(w);
-                                let btn = if i == 0 { btn.accent() } else { btn };
-                                if btn.show(ui, &p).clicked() {
-                                    choice = Some(i);
-                                }
-                            }
-                        });
-                    });
-            });
-        if modal.should_close() && choice.is_none() {
-            choice = Some(usize::MAX);
+        let mut content = div()
+            .px(px(24.0))
+            .pt(px(22.0))
+            .pb(px(24.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(ui::semibold(title, 20.0, p.text))
+            .child(text(body, 14.0, p.text));
+        if matches!(d, Dialog::GoTo) {
+            content = content.child(self.field_input(&self.goto_field, cx));
         }
-        let Some(c) = choice else { return };
-        let d = self.dialog.take().unwrap();
-        match d {
-            Dialog::NoPrinter => self.request_focus(ctx),
-            Dialog::SaveChanges(pending) => match c {
-                0 => self.save(ctx, false, Some(pending)),
-                1 => self.run_pending(ctx, pending),
-                _ => self.request_focus(ctx),
-            },
-            Dialog::BigFile(path, _) => {
-                if c == 0 {
-                    self.load(ctx, &path, None);
-                }
-                self.request_focus(ctx);
-            }
-            Dialog::Overwrite(path, then) => {
-                if c == 0 {
-                    self.save_checked(ctx, path, then, true, false);
-                }
-                self.request_focus(ctx);
-            }
-            Dialog::Lossy(path, then) => {
-                match c {
-                    0 => {
-                        self.enc = Encoding::Utf8;
-                        self.save_checked(ctx, path, then, true, true);
-                    }
-                    1 => self.save_checked(ctx, path, then, true, true),
-                    _ => {}
-                }
-                self.request_focus(ctx);
-            }
-            Dialog::Reload => {
-                if c == 0
-                    && let Some(f) = self.path.clone()
-                {
-                    let keep = self.selection.end;
-                    self.load(ctx, &f, Some(self.enc));
-                    let n = keep.min(self.text.chars().count());
-                    self.select(ctx, n..n);
-                } else {
-                    // ask again only after the next change on disk
-                    self.mtime = self.path.as_deref().and_then(doc::modified_time);
-                }
-                self.request_focus(ctx);
-            }
-            Dialog::GoTo(n) => {
-                if c == 0 {
-                    match n.trim().parse::<usize>() {
-                        Ok(l) if l >= 1 && l <= self.lines => {
-                            let b = if l == 1 {
-                                0
-                            } else {
-                                self.text
-                                    .match_indices('\n')
-                                    .nth(l - 2)
-                                    .map_or(0, |(i, _)| i + 1)
-                            };
-                            let ch = self.text[..b].chars().count();
-                            self.select(ctx, ch..ch);
-                        }
-                        _ => {
-                            self.toast(
-                                tr(
-                                    "The line number is out of range.",
-                                    "Takový řádek v souboru není.",
-                                ),
-                                Tone::Caution,
-                            );
-                        }
-                    }
-                }
-                self.request_focus(ctx);
-            }
+        let mut foot = div()
+            .bg(p.dialog_foot)
+            .rounded_b(px(ui::CONTROL_RADIUS))
+            .p(px(24.0))
+            .flex()
+            .flex_row()
+            .gap(px(8.0));
+        for (i, b) in buttons.into_iter().enumerate() {
+            let btn = Btn::new(("dialog-button", i), b);
+            let btn = if i == 0 { btn.accent() } else { btn };
+            foot = foot.child(btn.render(&p, Self::on(cx, Act::DialogChoice(i))).flex_1());
         }
-    }
-
-    /// Another program changed the file (checked when the window gets the focus back).
-    fn check_disk(&mut self, ctx: &egui::Context) {
-        let Some(path) = self.path.clone() else {
-            return;
-        };
-        let now = doc::modified_time(&path);
-        if now.is_none() || now == self.mtime || self.dialog.is_some() {
-            return;
-        }
-        if self.modified {
-            self.dialog = Some(Dialog::Reload);
-        } else {
-            let keep = self.selection.end;
-            self.load(ctx, &path, Some(self.enc));
-            let n = keep.min(self.text.chars().count());
-            self.select(ctx, n..n);
-            self.toast(
-                tr(
-                    "Another program changed the file – it was reloaded.",
-                    "Jiný program soubor změnil – byl znovu načten.",
+        Some(
+            div()
+                .id("smoke")
+                .absolute()
+                .inset_0()
+                .bg(p.smoke)
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .id("dialog")
+                        .w(px(440.0))
+                        .max_w(relative(0.92))
+                        .bg(p.dialog)
+                        .border_1()
+                        .border_color(p.card_stroke)
+                        .rounded(px(ui::CONTROL_RADIUS))
+                        .shadow_xl()
+                        .flex()
+                        .flex_col()
+                        .child(content)
+                        .child(foot),
                 ),
-                Tone::Success,
-            );
-        }
+        )
     }
 
-    fn act(&mut self, ctx: &egui::Context, acts: Vec<Act>) {
-        let key = |key: Key, modifiers: Modifiers| Event::Key {
-            key,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers,
-        };
+    /// While files are dragged over the window: a frame in the accent color.
+    fn drop_overlay(&self) -> Div {
+        let p = self.p;
+        div()
+            .absolute()
+            .inset(px(14.0))
+            .invisible()
+            .drag_over::<ExternalPaths>(|s, _, _, _| s.visible())
+            .rounded(px(ui::CARD_RADIUS))
+            .bg(p.bg.alpha(0xF0))
+            .border_2()
+            .border_color(p.accent)
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .child(ui::semibold(tr("Drop the file here", "Pusť soubor sem"), 20.0, p.text))
+    }
+
+    fn act(&mut self, acts: Vec<Act>, window: &mut Window, cx: &mut Context<Self>) {
         for a in acts {
-            // commands for the text give the keyboard back to it
-            if matches!(
-                a,
-                Act::Undo
-                    | Act::Redo
-                    | Act::Cut
-                    | Act::Copy
-                    | Act::Delete
-                    | Act::TimeDate
-                    | Act::WordWrap
-                    | Act::Zoom(_)
-                    | Act::Encoding(_)
-                    | Act::Eol(_)
-                    | Act::LineNumbers
-                    | Act::Syntax
-                    | Act::Spelling
-                    | Act::StatusBar
-                    | Act::UiLang(_)
-                    | Act::Theme(_)
-            ) && self.find.as_ref().is_none_or(|f| !f.focus)
-            {
-                self.refocus = true;
-                ctx.request_repaint();
+            if self.dialog.is_some() && !matches!(a, Act::DialogChoice(_) | Act::DismissToast) {
+                continue;
             }
             match a {
-                Act::New => self.guard(ctx, Pending::New),
+                Act::New => self.guard(Pending::New, window, cx),
                 Act::NewWindow => self.new_window(None),
-                Act::Open => self.guard(ctx, Pending::Open),
-                Act::Save => self.save(ctx, false, None),
-                Act::SaveAs => self.save(ctx, true, None),
+                Act::Open => self.guard(Pending::Open, window, cx),
+                Act::Save => self.save(false, None, window, cx),
+                Act::SaveAs => self.save(true, None, window, cx),
                 Act::PageSetup | Act::Print if !crate::print::has_printer() => {
                     self.dialog = Some(Dialog::NoPrinter)
                 }
@@ -2335,68 +2016,90 @@ impl HeMiPadApp {
                     }
                 }
                 Act::Print => {
-                    let sel = self.selected_text().to_string();
+                    let text = self.text(cx);
+                    let sel = self.selected_text(cx);
                     let sel = (!sel.is_empty()).then_some(sel.as_str());
-                    match crate::print::print(
+                    if let Err(e) = crate::print::print(
                         self.hwnd,
                         &self.name(),
-                        &self.text,
+                        &text,
                         sel,
                         &self.s.font,
                         self.s.margins,
                     ) {
-                        Ok(_) => {}
-                        Err(e) => self.fail(e, None),
+                        self.fail(e, None);
                     }
                 }
-                Act::Exit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                Act::Undo => self.inject.push(key(Key::Z, Modifiers::COMMAND)),
-                Act::Redo => self.inject.push(key(Key::Y, Modifiers::COMMAND)),
-                Act::Cut => self.inject.push(Event::Cut),
-                Act::Copy => self.inject.push(Event::Copy),
-                Act::Paste => {
-                    self.request_focus(ctx);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                Act::Exit => {
+                    // as the close button: unsaved changes are asked about first
+                    if self.close_requested(window, cx) {
+                        window.remove_window();
+                        return;
+                    }
                 }
-                Act::Delete => self.inject.push(key(Key::Delete, Modifiers::NONE)),
+                Act::Undo => self.editor_action(Box::new(input::Undo), window, cx),
+                Act::Redo => self.editor_action(Box::new(input::Redo), window, cx),
+                Act::Cut => self.editor_action(Box::new(input::Cut), window, cx),
+                Act::Copy => self.editor_action(Box::new(input::Copy), window, cx),
+                Act::Paste => self.editor_action(Box::new(input::Paste), window, cx),
+                Act::Delete => self.editor_action(Box::new(input::Delete), window, cx),
                 Act::SelectAll => {
-                    let n = self.text.chars().count();
-                    self.select(ctx, 0..n);
-                    self.scroll_to_cursor = false;
-                    self.request_focus(ctx);
+                    self.editor.update(cx, |e, cx| e.select_all(window, cx));
+                    self.focus_editor(window, cx);
                 }
                 Act::Find(replace) => {
-                    let sel = self.selected_text();
-                    let pre = (!sel.is_empty() && !sel.contains('\n')).then(|| sel.to_string());
-                    match &mut self.find {
-                        Some(f) => {
-                            if let Some(q) = pre {
-                                f.query = q;
-                            }
-                            f.show_replace |= replace;
-                            f.focus = true;
-                        }
-                        None => {
-                            self.find = Some(Find {
-                                query: pre.unwrap_or_default(),
-                                replace: String::new(),
-                                show_replace: replace,
-                                focus: true,
-                            })
-                        }
+                    let sel = self.selected_text(cx);
+                    if !sel.is_empty() && !sel.contains('\n') {
+                        self.find_field
+                            .update(cx, |f, cx| f.set_value(sel, window, cx));
                     }
+                    self.find = true;
+                    self.show_replace |= replace;
+                    self.about = false;
+                    let field = if replace { &self.replace_field } else { &self.find_field };
+                    let field = if replace && self.find_field.read(cx).value().is_empty() {
+                        &self.find_field
+                    } else {
+                        field
+                    };
+                    field.update(cx, |f, cx| {
+                        f.focus(window, cx);
+                        f.select_all(window, cx);
+                    });
                 }
-                Act::FindNext(fwd) => self.find_next(ctx, fwd),
-                Act::ReplaceOne => self.replace_one(ctx),
-                Act::ReplaceAll => self.replace_all(ctx),
+                Act::FindNext(fwd) => self.find_next(fwd, window, cx),
+                Act::ReplaceOne => self.replace_one(window, cx),
+                Act::ReplaceAll => self.replace_all(window, cx),
                 Act::CloseFind => {
-                    self.find = None;
-                    self.highlight = None;
-                    self.request_focus(ctx);
+                    self.find = false;
+                    *self.found.borrow_mut() = None;
+                    self.editor.update(cx, |e, cx| e.refresh(cx));
+                    self.focus_editor(window, cx);
                 }
-                Act::GoTo => self.dialog = Some(Dialog::GoTo(self.stats.line.to_string())),
-                Act::TimeDate => self.inject.push(Event::Paste(sys::time_date())),
-                Act::WordWrap => self.s.word_wrap = !self.s.word_wrap,
+                Act::ToggleReplace => self.show_replace = !self.show_replace,
+                Act::MatchCase => self.s.match_case = !self.s.match_case,
+                Act::WrapAround => self.s.wrap_around = !self.s.wrap_around,
+                Act::GoTo => {
+                    let line = {
+                        let st = self.editor.read(cx);
+                        st.text().offset_to_point(st.cursor().min(st.text().len())).row + 1
+                    };
+                    self.goto_field.update(cx, |f, cx| {
+                        f.set_value(line.to_string(), window, cx);
+                        f.focus(window, cx);
+                        f.select_all(window, cx);
+                    });
+                    self.dialog = Some(Dialog::GoTo);
+                }
+                Act::TimeDate => {
+                    let t = sys::time_date();
+                    self.editor.update(cx, |e, cx| e.insert(t, window, cx));
+                    self.focus_editor(window, cx);
+                }
+                Act::WordWrap => {
+                    self.s.word_wrap = !self.s.word_wrap;
+                    self.setup_editor(window, cx);
+                }
                 Act::Zoom(d) => {
                     self.s.zoom = match d {
                         0 => 1.0,
@@ -2406,12 +2109,18 @@ impl HeMiPadApp {
                     self.s.zoom = (self.s.zoom * 10.0).round() / 10.0;
                 }
                 Act::StatusBar => self.s.status_bar = !self.s.status_bar,
-                Act::LineNumbers => self.s.line_numbers = !self.s.line_numbers,
-                Act::Syntax => self.s.syntax = !self.s.syntax,
+                Act::LineNumbers => {
+                    self.s.line_numbers = !self.s.line_numbers;
+                    self.setup_editor(window, cx);
+                }
+                Act::Syntax => {
+                    self.s.syntax = !self.s.syntax;
+                    self.setup_editor(window, cx);
+                }
                 Act::Spelling => {
                     self.s.spelling = !self.s.spelling;
-                    self.spell_failed = false;
-                    self.spell_due = Some(Instant::now());
+                    self.spell.borrow_mut().failed = false;
+                    self.spell_told = false;
                     if self.s.spelling && !self.lang.is_prose() {
                         self.toast(
                             tr(
@@ -2421,11 +2130,18 @@ impl HeMiPadApp {
                             Tone::Caution,
                         );
                     }
+                    let len = self.editor.read(cx).text().len();
+                    self.attach_spelling(len, cx);
                 }
                 Act::About(on) => {
                     self.about = on;
-                    // back in the text: the cursor in the editor again
-                    self.refocus = !on;
+                    self.dropdown = None;
+                    if on {
+                        window.focus(&self.focus, cx);
+                    } else {
+                        // back in the text: the cursor in the editor again
+                        self.focus_editor(window, cx);
+                    }
                 }
                 Act::ShellMenu => match crate::shell_menu::set(!self.shell_menu) {
                     Ok(()) => {
@@ -2508,7 +2224,7 @@ impl HeMiPadApp {
                 }
                 Act::Theme(m) => {
                     self.s.theme = m;
-                    self.follow_theme(ctx, true);
+                    self.follow_theme(window, cx, true);
                 }
                 Act::UiLang(c) => {
                     self.s.language = c;
@@ -2559,256 +2275,395 @@ impl HeMiPadApp {
                     }
                 }
                 Act::SpellReplace(r, w) => {
-                    self.edit(ctx, r, &w, false);
-                    self.request_focus(ctx);
+                    self.edit(r, &w, window, cx);
+                    self.focus_editor(window, cx);
                 }
                 Act::SpellAdd(w) => {
-                    if self.ensure_spell(ctx)
-                        && let Some(sp) = &self.spell
-                    {
-                        sp.add(w);
-                    }
-                    self.spell_sent = 0;
-                    self.spell_due = Some(Instant::now() + Duration::from_millis(150));
+                    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| DIRTY.store(true, Ordering::Relaxed));
+                    checker::add(&self.spell, &wake, &w);
+                    self.spell_due = Some(Instant::now());
                 }
                 Act::SpellIgnore(w) => {
-                    if self.ensure_spell(ctx)
-                        && let Some(sp) = &self.spell
-                    {
-                        sp.ignore(w.clone());
+                    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| DIRTY.store(true, Ordering::Relaxed));
+                    checker::ignore(&self.spell, &wake, &w);
+                    self.spell_due = Some(Instant::now());
+                }
+                Act::Dropdown(which) => self.dropdown = which,
+                Act::Menu(which) => self.show_menu(which, cx),
+                Act::CloseMenu => self.menu = None,
+                Act::DialogChoice(c) => self.dialog_choice(c, window, cx),
+            }
+        }
+        self.save_settings();
+        cx.notify();
+    }
+
+    fn dialog_choice(&mut self, c: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = self.dialog.take() else { return };
+        match d {
+            Dialog::NoPrinter => {}
+            Dialog::SaveChanges(pending) => match c {
+                0 => self.save(false, Some(pending), window, cx),
+                1 => {
+                    if matches!(pending, Pending::Close) {
+                        self.allow_close = true;
                     }
-                    self.ignored.push(w);
-                    self.spell_sent = 0;
-                    self.spell_due = Some(Instant::now() + Duration::from_millis(150));
+                    self.run_pending(pending, window, cx);
+                    return;
+                }
+                _ => {}
+            },
+            Dialog::BigFile(path, _) => {
+                if c == 0 {
+                    self.load(&path, None, window, cx);
+                }
+            }
+            Dialog::Overwrite(path, then) => {
+                if c == 0 {
+                    self.save_checked(path, then, true, false, window, cx);
+                }
+            }
+            Dialog::Lossy(path, then) => match c {
+                0 => {
+                    self.enc = Encoding::Utf8;
+                    self.save_checked(path, then, true, true, window, cx);
+                }
+                1 => self.save_checked(path, then, true, true, window, cx),
+                _ => {}
+            },
+            Dialog::Reload => {
+                if c == 0
+                    && let Some(f) = self.path.clone()
+                {
+                    self.reload(&f, window, cx);
+                } else {
+                    // ask again only after the next change on disk
+                    self.mtime = self.path.as_deref().and_then(doc::modified_time);
+                }
+            }
+            Dialog::GoTo => {
+                if c == 0 {
+                    let n = self.goto_field.read(cx).value().to_string();
+                    match n.trim().parse::<usize>() {
+                        Ok(l) if l >= 1 && l <= self.lines => {
+                            let text = self.text(cx);
+                            let b = if l == 1 {
+                                0
+                            } else {
+                                text.match_indices('\n').nth(l - 2).map_or(0, |(i, _)| i + 1)
+                            };
+                            self.select(b..b, cx);
+                        }
+                        _ => {
+                            self.toast(
+                                tr(
+                                    "The line number is out of range.",
+                                    "Takový řádek v souboru není.",
+                                ),
+                                Tone::Caution,
+                            );
+                        }
+                    }
                 }
             }
         }
-    }
-
-    fn update_title(&mut self, ctx: &egui::Context) {
-        let t = format!(
-            "{}{} - HeMiPad",
-            if self.modified { "*" } else { "" },
-            self.name()
-        );
-        if t != self.title {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(t.clone()));
-            self.title = t;
+        if self.dialog.is_none() && !self.about {
+            self.focus_editor(window, cx);
         }
     }
 }
 
-impl eframe::App for HeMiPadApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        // another HeMi app switched the shared language: this app's setting follows it
-        if self.s.language != i18n::choice() {
-            self.s.language = i18n::choice();
-            let _ = self.s.save();
-        }
-        self.follow_theme(&ctx, false);
+/// An action of a menu or a shortcut as a command of the window.
+macro_rules! on_actions {
+    ($root:expr, $cx:expr, $( $action:ty => $act:expr ),* $(,)?) => {
+        $root$(.on_action($cx.listener(|this: &mut HeMiPadApp, _: &$action, window, cx| {
+            this.act(vec![$act], window, cx)
+        })))*
+    };
+}
 
-        // closing the window: ask about unsaved changes, remember the window
-        if ctx.input(|i| i.viewport().close_requested()) {
-            if self.modified && !self.allow_close {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                if self.dialog.is_none() {
-                    self.dialog = Some(Dialog::SaveChanges(Pending::Close));
+impl Render for HeMiPadApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.update_title(window);
+        let p = self.p;
+        let root = div()
+            .id("root")
+            .track_focus(&self.focus)
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .font_family(fonts().body)
+            .text_color(p.text)
+            .when(!theme::mica(), |d| d.bg(p.bg));
+        let root = on_actions!(root, cx,
+            New => Act::New,
+            NewWindow => Act::NewWindow,
+            Open => Act::Open,
+            Save => Act::Save,
+            SaveAs => Act::SaveAs,
+            PageSetup => Act::PageSetup,
+            Print => Act::Print,
+            Exit => Act::Exit,
+            UndoText => Act::Undo,
+            RedoText => Act::Redo,
+            CutText => Act::Cut,
+            CopyText => Act::Copy,
+            PasteText => Act::Paste,
+            DeleteText => Act::Delete,
+            SelectAllText => Act::SelectAll,
+            Find => Act::Find(false),
+            ReplaceBar => Act::Find(true),
+            FindNext => Act::FindNext(true),
+            FindPrevious => Act::FindNext(false),
+            GoTo => Act::GoTo,
+            TimeDate => Act::TimeDate,
+            WordWrap => Act::WordWrap,
+            ZoomIn => Act::Zoom(1),
+            ZoomOut => Act::Zoom(-1),
+            ZoomReset => Act::Zoom(0),
+            StatusBar => Act::StatusBar,
+            LineNumbers => Act::LineNumbers,
+            Spelling => Act::Spelling,
+            Syntax => Act::Syntax,
+        );
+        let mut root = root
+            .on_action(cx.listener(|this: &mut Self, a: &SetEncoding, window, cx| {
+                if let Some(e) = Encoding::ALL.get(a.0) {
+                    this.act(vec![Act::Encoding(*e)], window, cx)
                 }
-            } else {
-                ctx.input(|i| {
-                    let v = i.viewport();
-                    self.s.maximized = v.maximized.unwrap_or(false);
-                    if !self.s.maximized && v.minimized != Some(true) {
-                        if let Some(r) = v.inner_rect {
-                            self.s.width = r.width();
-                            self.s.height = r.height();
-                        }
-                        if let Some(r) = v.outer_rect {
-                            self.s.position = Some((r.min.x, r.min.y));
-                            self.s.scale = v.native_pixels_per_point.unwrap_or(1.0);
-                        }
+            }))
+            .on_action(cx.listener(|this: &mut Self, a: &SetEol, window, cx| {
+                if let Some(e) = Eol::ALL.get(a.0) {
+                    this.act(vec![Act::Eol(*e)], window, cx)
+                }
+            }))
+            // Ctrl+F, Ctrl+H and Esc of the editor: the find bar of HeMiPad instead of the editor's own
+            .capture_action(cx.listener(|this: &mut Self, _: &input::Search, window, cx| {
+                cx.stop_propagation();
+                this.act(vec![Act::Find(false)], window, cx);
+            }))
+            .capture_action(cx.listener(|this: &mut Self, _: &input::Replace, window, cx| {
+                cx.stop_propagation();
+                this.act(vec![Act::Find(true)], window, cx);
+            }))
+            .capture_action(cx.listener(|this: &mut Self, _: &input::Escape, window, cx| {
+                if this.menu.is_some() {
+                    cx.stop_propagation();
+                    this.act(vec![Act::CloseMenu], window, cx);
+                } else if this.dialog.is_some() {
+                    cx.stop_propagation();
+                    this.act(vec![Act::DialogChoice(usize::MAX)], window, cx);
+                } else if this.dropdown.is_some() {
+                    cx.stop_propagation();
+                    this.act(vec![Act::Dropdown(None)], window, cx);
+                } else if this.about {
+                    cx.stop_propagation();
+                    this.act(vec![Act::About(false)], window, cx);
+                } else if this.find {
+                    cx.stop_propagation();
+                    this.act(vec![Act::CloseFind], window, cx);
+                }
+            }))
+            .on_key_down(cx.listener(|this: &mut Self, e: &KeyDownEvent, window, cx| {
+                // Esc where no text field has the focus (the settings page, a dialog)
+                if e.keystroke.key == "escape" {
+                    if this.menu.is_some() {
+                        this.act(vec![Act::CloseMenu], window, cx);
+                    } else if this.dialog.is_some() {
+                        this.act(vec![Act::DialogChoice(usize::MAX)], window, cx);
+                    } else if this.dropdown.is_some() {
+                        this.act(vec![Act::Dropdown(None)], window, cx);
+                    } else if this.about {
+                        this.act(vec![Act::About(false)], window, cx);
                     }
-                });
-                // the window is closing: no place left to show a failure (the earlier changes were saved, or told)
-                let _ = self.s.save();
+                }
+            }))
+            // files dropped from File Explorer: the first here, each other one in a new window (as Notepad)
+            .on_drop(cx.listener(|this: &mut Self, paths: &ExternalPaths, window, cx| {
+                let files: Vec<PathBuf> = paths.paths().iter().filter(|p| p.is_file()).cloned().collect();
+                if let Some((first, rest)) = files.split_first() {
+                    for f in rest {
+                        this.new_window(Some(f));
+                    }
+                    window.activate_window();
+                    this.about = false;
+                    this.guard(Pending::OpenPath(first.clone()), window, cx);
+                    cx.notify();
+                }
+            }))
+            // Ctrl + the mouse wheel zooms (caught before the editor scrolls)
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    {
+                        let this = cx.weak_entity();
+                        move |_, _, window, _| {
+                            let this = this.clone();
+                            window.on_mouse_event(move |e: &ScrollEvent, phase, _, cx| {
+                                if phase == DispatchPhase::Capture && e.modifiers.control {
+                                    let dy = f32::from(e.delta.pixel_delta(px(20.0)).y);
+                                    if dy != 0.0 {
+                                        cx.stop_propagation();
+                                        let _ = this.update(cx, |app, cx| {
+                                            app.s.zoom = (((app.s.zoom + if dy > 0.0 { 0.1 } else { -0.1 })
+                                                .clamp(0.1, 5.0))
+                                                * 10.0)
+                                                .round()
+                                                / 10.0;
+                                            app.save_settings();
+                                            cx.notify();
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                    },
+                )
+                .absolute()
+                .size_0(),
+            );
+        if self.about {
+            root = root
+                .child(div().px(px(28.0)).pt(px(14.0)).pb(px(14.0)).child(self.settings_header(cx)))
+                .child(
+                    div()
+                        .id("settings")
+                        .flex_1()
+                        .min_h_0()
+                        .px(px(28.0))
+                        .overflow_y_scrollbar()
+                        .child(self.settings_page(cx).pb(px(24.0))),
+                );
+        } else {
+            root = root.child(self.menu_bar(cx));
+            if self.find {
+                root = root.child(self.find_bar(cx));
+            }
+            root = root.child(self.editor_view(cx));
+            if self.s.status_bar {
+                root = root.child(self.status_bar(cx));
+            } else {
+                root = root.child(div().h(px(8.0)).flex_none());
             }
         }
-
-        // files dropped from File Explorer: the first here, each other one in a new window (as Notepad)
-        let dropped: Vec<PathBuf> = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .map(|f| f.path().to_path_buf())
-                .filter(|p| !p.as_os_str().is_empty() && p.is_file())
-                .collect()
-        });
-        if let Some((first, rest)) = dropped.split_first() {
-            for f in rest {
-                self.new_window(Some(f));
-            }
-            self.guard(&ctx, Pending::OpenPath(first.clone()));
-        }
-        let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
-        if focused && !self.focused {
-            self.check_disk(&ctx);
-        }
-        self.focused = focused;
-        if self
+        let bottom = if self.about || !self.s.status_bar { 20.0 } else { 40.0 };
+        let toast = self
             .toast
             .as_ref()
-            .is_some_and(|t| Instant::now() > t.until)
-        {
-            self.toast = None;
-        }
-        if let Some(t) = &self.toast {
-            ctx.request_repaint_after(t.until.saturating_duration_since(Instant::now()));
-        }
-
-        let mut acts = Vec::new();
-        self.shortcuts(&ctx, &mut acts);
-        // pasted text may bring "\r\n": the editor keeps only "\n"
-        ctx.input_mut(|i| {
-            for e in i.events.iter_mut() {
-                if let Event::Paste(s) = e
-                    && s.contains('\r')
-                {
-                    *s = doc::normalize(s);
-                }
-            }
-        });
-        if std::mem::take(&mut self.refocus) && self.dialog.is_none() {
-            ctx.memory_mut(|m| m.request_focus(editor_id()));
-        }
-        // commands from the menus for the editor (Undo, Cut, Copy, Delete, F5…)
-        if !self.inject.is_empty() && self.dialog.is_none() {
-            ctx.memory_mut(|m| m.request_focus(editor_id()));
-            let events = std::mem::take(&mut self.inject);
-            ctx.input_mut(|i| i.events.extend(events));
-        }
-        if self.dialog.is_none() {
-            self.editor_keys(&ctx);
-        }
-
-        let p = self.p;
-        let bg = self.backdrop();
-        let bar = egui::Frame::new().fill(bg).inner_margin(Margin {
-            left: 6,
-            right: 6,
-            top: 2,
-            bottom: 2,
-        });
-        // the settings in the whole window (the gear); Esc and the arrow go back to the text
-        if self.about {
-            if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                acts.push(Act::About(false));
-            }
-            egui::Panel::top("settings-header")
-                .frame(egui::Frame::new().fill(bg).inner_margin(Margin {
-                    left: 28,
-                    right: 28,
-                    top: 14,
-                    bottom: 14,
-                }))
-                .show_separator_line(false)
-                .show(ui, |ui| self.settings_header(ui, &mut acts));
-            if let Some(t) = &self.toast
-                && toast(&ctx, &p, t.tone, &t.text, 20.0)
-            {
-                acts.push(Act::DismissToast);
-            }
-            egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(bg).inner_margin(Margin {
-                    left: 28,
-                    right: 20,
-                    top: 0,
-                    bottom: 4,
-                }))
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            egui::Frame::new()
-                                .inner_margin(Margin {
-                                    left: 0,
-                                    right: 8,
-                                    top: 0,
-                                    bottom: 12,
-                                })
-                                .show(ui, |ui| self.settings_page(ui, &mut acts));
-                        });
-                });
-            self.dialogs(&ctx);
-            self.act(&ctx, acts);
-            if self.s != self.saved_settings {
-                self.saved_settings = self.s.clone();
-                self.save_settings();
-            }
-            return;
-        }
-        egui::Panel::top("menu")
-            .frame(bar)
-            .show_separator_line(false)
-            .show(ui, |ui| self.menu_bar(ui, &mut acts));
-        if self.find.is_some() {
-            egui::Panel::top("find")
-                .frame(egui::Frame::new().fill(bg).inner_margin(Margin {
-                    left: 8,
-                    right: 8,
-                    top: 2,
-                    bottom: 6,
-                }))
-                .show_separator_line(false)
-                .show(ui, |ui| self.find_bar(ui, &mut acts));
-        }
-        if self.s.status_bar {
-            egui::Panel::bottom("status")
-                .frame(egui::Frame::new().fill(bg).inner_margin(Margin {
-                    left: 12,
-                    right: 6,
-                    top: 1,
-                    bottom: 1,
-                }))
-                .show_separator_line(false)
-                .show(ui, |ui| self.status_bar(ui, &mut acts));
-        }
-        // above the status bar
-        if let Some(t) = &self.toast
-            && toast(
-                &ctx,
-                &p,
-                t.tone,
-                &t.text,
-                if self.s.status_bar { 44.0 } else { 20.0 },
-            )
-        {
-            acts.push(Act::DismissToast);
-        }
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(bg).inner_margin(Margin {
-                left: 10,
-                right: 10,
-                top: 2,
-                bottom: 2,
-            }))
-            .show(ui, |ui| self.editor(ui, &mut acts));
-        self.dialogs(&ctx);
-        self.act(&ctx, acts);
-        self.spell_tick(&ctx);
-        self.update_title(&ctx);
-        if self.s != self.saved_settings {
-            self.saved_settings = self.s.clone();
-            self.save_settings();
-        }
-    }
-
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        self.backdrop().to_normalized_gamma_f32()
+            .map(|t| ui::toast(&p, t.tone, &t.text, bottom, Self::on(cx, Act::DismissToast)));
+        let menu = self
+            .menu
+            .as_ref()
+            .map(|m| ui::popup_menu(&p, m, Self::pick(cx, Act::CloseMenu)));
+        root.children(toast)
+            .child(self.drop_overlay())
+            .children(self.dialog_view(cx))
+            .children(menu)
     }
 }
 
-// ---------------------------------------------------------------------- parts
+/// The window of Windows behind the GPUI window (the title bar, the owner of the dialogs of Windows).
+fn window_hwnd(window: &Window) -> isize {
+    match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(w)) => w.hwnd.get(),
+        _ => 0,
+    }
+}
+
+/// The light or dark theme of the components (tooltips, the text fields, the scroll bars) with the palette.
+fn apply_component_theme(p: &Palette, cx: &mut App) {
+    use gpui_kit::component::theme::{Theme, ThemeMode};
+    Theme::change(
+        if p.light {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        },
+        None,
+        cx,
+    );
+}
+
+/// Unused colors of the palette are still part of the look of the other HeMi apps.
+#[allow(dead_code)]
+fn _palette_colors(p: &Palette) -> [Color32; 4] {
+    [p.info_bg, p.control_disabled, p.success_bg, p.caution_bg]
+}
+
+// ---------------------------------------------------------------------- helpers
+
+/// The next match of `query` from the selection `sel` (bytes), forward or back, as bytes.
+fn find_in(
+    text: &str,
+    query: &str,
+    sel: &Range<usize>,
+    forward: bool,
+    match_case: bool,
+    wrap: bool,
+) -> Option<Range<usize>> {
+    let fold = |c: char| {
+        if match_case {
+            c
+        } else {
+            c.to_lowercase().next().unwrap_or(c)
+        }
+    };
+    let q: Vec<char> = query.chars().map(fold).collect();
+    let hay: Vec<(usize, char)> = text.char_indices().map(|(b, c)| (b, fold(c))).collect();
+    if q.is_empty() || q.len() > hay.len() {
+        return None;
+    }
+    let last = hay.len() - q.len();
+    let at = |i: usize| hay[i..i + q.len()].iter().map(|x| x.1).eq(q.iter().copied());
+    let char_of = |b: usize| hay.partition_point(|x| x.0 < b);
+    let found = if forward {
+        let from = char_of(sel.end).min(last + 1);
+        (from..=last)
+            .find(|&i| at(i))
+            .or_else(|| wrap.then(|| (0..from.min(last + 1)).find(|&i| at(i))).flatten())
+    } else {
+        let to = char_of(sel.start).min(last + 1);
+        (0..to)
+            .rev()
+            .find(|&i| at(i))
+            .or_else(|| wrap.then(|| (to..=last).rev().find(|&i| at(i))).flatten())
+    }?;
+    let end = hay.get(found + q.len()).map_or(text.len(), |x| x.0);
+    Some(hay[found].0..end)
+}
+
+/// Every match of `query` replaced: the new text and how many.
+fn replace_in(text: &str, query: &str, with: &str, match_case: bool) -> (String, usize) {
+    let fold = |c: char| {
+        if match_case {
+            c
+        } else {
+            c.to_lowercase().next().unwrap_or(c)
+        }
+    };
+    let qf: Vec<char> = query.chars().map(fold).collect();
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let (mut i, mut n) = (0, 0);
+    while i < chars.len() {
+        if !qf.is_empty()
+            && i + qf.len() <= chars.len()
+            && chars[i..i + qf.len()]
+                .iter()
+                .map(|&c| fold(c))
+                .eq(qf.iter().copied())
+        {
+            out.push_str(with);
+            i += qf.len();
+            n += 1;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    (out, n)
+}
 
 /// How the file indents: a tab, or the spaces it uses most (YAML and JSON: 2 spaces when nothing is indented yet).
 fn indent_unit(text: &str, lang: Lang) -> String {
@@ -2861,64 +2716,13 @@ fn group_digits(n: usize) -> String {
     out
 }
 
-fn sep(ui: &mut egui::Ui, p: &Palette) {
-    let (r, _) = ui.allocate_exact_size(vec2(9.0, 14.0), egui::Sense::hover());
-    ui.painter().vline(
-        r.center().x,
-        r.y_range(),
-        Stroke::new(1.0, p.text3.gamma_multiply(0.5)),
-    );
-}
-
-/// A wavy red line under a misspelled word.
-fn squiggle(painter: &egui::Painter, x0: f32, x1: f32, y: f32, color: Color32) {
-    if x1 - x0 < 2.0 {
-        return;
+/// A percentage: "120%" in English, "120 %" in Czech.
+fn percent(v: i32) -> String {
+    if i18n::cz() {
+        format!("{v} %")
+    } else {
+        format!("{v}%")
     }
-    let mut pts = Vec::new();
-    let mut x = x0;
-    let mut up = true;
-    while x < x1 {
-        pts.push(pos2(x, if up { y - 1.2 } else { y + 1.2 }));
-        x += 2.0;
-        up = !up;
-    }
-    pts.push(pos2(x1, y));
-    painter.add(Shape::line(pts, Stroke::new(1.0, color)));
-}
-
-fn item(ui: &mut egui::Ui, text: &str, shortcut: &str, act: Act, acts: &mut Vec<Act>) {
-    item_if(ui, true, text, shortcut, act, acts);
-}
-
-fn item_if(
-    ui: &mut egui::Ui,
-    enabled: bool,
-    text: &str,
-    shortcut: &str,
-    act: Act,
-    acts: &mut Vec<Act>,
-) {
-    let b = egui::Button::new((blank(), text)).shortcut_text(RichText::new(shortcut).size(12.0));
-    if ui.add_enabled(enabled, b).clicked() {
-        acts.push(act);
-    }
-}
-
-/// An invisible check mark: keeps the texts of all menu items in one column.
-fn blank() -> RichText {
-    RichText::new(CHECK.to_string())
-        .font(theme::icon(12.0))
-        .color(Color32::TRANSPARENT)
-}
-
-/// A menu item with a check mark when `on`.
-fn check_item(ui: &mut egui::Ui, p: &Palette, on: bool, text: &str, shortcut: &str) -> bool {
-    let mark = RichText::new(CHECK.to_string())
-        .font(theme::icon(12.0))
-        .color(if on { p.text } else { Color32::TRANSPARENT });
-    ui.add(egui::Button::new((mark, text)).shortcut_text(RichText::new(shortcut).size(12.0)))
-        .clicked()
 }
 
 /// The window as the owner of the file dialogs.
@@ -2939,5 +2743,44 @@ impl HasDisplayHandle for Parent {
         Ok(unsafe {
             DisplayHandle::borrow_raw(RawDisplayHandle::Windows(WindowsDisplayHandle::new()))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Lang, find_in, indent_unit, replace_in};
+    use std::ops::Range;
+
+    #[test]
+    fn find_forward_back_and_around() {
+        let t = "Čau ahoj, AHOJ ahoj";
+        let s = |r: Range<usize>| &t[r];
+        let r = find_in(t, "ahoj", &(0..0), true, false, true).unwrap();
+        assert_eq!(s(r.clone()), "ahoj");
+        let r2 = find_in(t, "ahoj", &r, true, false, true).unwrap();
+        assert_eq!(s(r2.clone()), "AHOJ");
+        let r3 = find_in(t, "ahoj", &r2, true, true, true).unwrap();
+        assert_eq!(r3.start, t.rfind("ahoj").unwrap());
+        // around to the first one
+        let r4 = find_in(t, "ahoj", &r3, true, true, true).unwrap();
+        assert_eq!(r4, r);
+        assert_eq!(find_in(t, "ahoj", &r3, true, true, false), None);
+        // back
+        let b = find_in(t, "čau", &(t.len()..t.len()), false, false, false).unwrap();
+        assert_eq!(b, 0..4);
+    }
+
+    #[test]
+    fn replace_counts() {
+        assert_eq!(replace_in("a A a", "a", "bb", false), ("bb bb bb".into(), 3));
+        assert_eq!(replace_in("a A a", "a", "b", true), ("b A b".into(), 2));
+        assert_eq!(replace_in("abc", "", "x", true), ("abc".into(), 0));
+    }
+
+    #[test]
+    fn indentation() {
+        assert_eq!(indent_unit("a\n    b\n    c\n", Lang::Plain), "    ");
+        assert_eq!(indent_unit("a\n\tb\n", Lang::Plain), "\t");
+        assert_eq!(indent_unit("{}", Lang::Json), "  ");
     }
 }
