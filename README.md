@@ -70,7 +70,7 @@ runs without the Visual C++ Redistributable).
 | `src\shell_menu.rs` | The optional File Explorer item (`HKCU\Software\Classes`). |
 | `src\launcher.rs` | HeMi Launcher on this PC: the button for updates in About. |
 | `src\sys.rs` | Small Windows helpers: a new window, the time and date of F5, the font of the editor. |
-| `src\theme.rs`, `src\widgets.rs`, `src\i18n.rs` | The Windows 11 look in egui and the texts in two languages. |
+| `src\theme.rs`, `src\ui.rs`, `src\i18n.rs` | The Windows 11 look in GPUI (menus included) and the texts in two languages. |
 | `assets` | The icon and the notices of the components. |
 
 ## License

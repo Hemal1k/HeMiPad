@@ -1,6 +1,6 @@
 [package]
 name = "hemipad"
-version = "1.5.5"
+version = "2.0.0"
 edition = "2024"
 description = "HeMiPad – a fast, simple text editor"
 authors = ["Richard Hemala"]
